@@ -1,12 +1,12 @@
-# git-mq - the git-native merge-queue
+# git-mq
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Thousands of PRs/hr with ~40 ms merge-queue overhead.
+A git-native merge queue. Thousands of PRs/hr with ~40 ms queue overhead.
 
-- **On your laptop:** Run parallel coding agents in reused worktrees, submit commits with `git mq submit --wait`.
-- **With a build cluster:** Scale compile and test compute horizontally across remote workers while sharing one build cache.
-- **On Github:** Sandbox untrusted PRs in disposable Firecracker microVMs and drive merges from GitHub's Approve and Enable auto-merge buttons.
+- **On your laptop:** Run parallel coding agents in reused worktrees and submit commits with `git mq submit --wait`.
+- **With a build cluster:** Run builds and tests across remote workers with a shared build cache.
+- **On GitHub:** Sandbox untrusted PRs in disposable Firecracker microVMs and merge from GitHub's Approve and Enable auto-merge buttons.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/flow-dark.svg">
@@ -38,19 +38,17 @@ After `drain` updates `origin/main`, `git mq sync` rebases linked worktrees onto
 
 ## Live dashboard (`git mq ui`)
 
-The dashboard follows submissions from **Worktrees → Queued → Verifying → Landed**. Quarantined jobs appear below the stages. A brief notice shows observed moves, and the selection follows a submitted worktree into the queue. Use `←/→` to jump between occupied stages and `↑/↓` to select jobs. At widths below 72 columns the board collapses to a list.
+The TUI tracks submissions across **Worktrees → Queued → Verifying → Landed**, with quarantined jobs below. A live BEP panel follows the selected job and shows batch progress, cache hits, test attempts, timelines (`t`), and gate output (`L`).
 
-The BEP panel follows the selected submission. It shows progress for the entire batch, including skipped targets, test attempts, cache hits and recent errors. If the selection has no recorded batch, the panel says so. Press `g` to jump to a verifying submission or the most recent landing. Use `B` for BEP details, `t` for a waterfall timeline, `s` to change its sort order and `L` for gate output. Scroll the BEP pane with the mouse wheel or `PgUp` and `PgDn`. In the expanded view, `↑` and `↓` (or `k` and `j`) move one line, `Home` returns to live updates and `End` jumps to the oldest result. The pane retains the latest 4,096 test attempts and 256 errors. In Rex, press `o` inside the log to follow it in a separate pane, or inside the timeline to open an available trace viewer.
-
-Use `1–5` to choose Dashboard, Queue, Worktrees, Recent or Backlog. Recent shows the latest 15 matching landings. The hourly graph uses five-minute intervals, newest on the right. Press `/` to filter, `i` to expand details, and `Enter` to inspect the failure, live verification, activity or diff. Press `?` for shortcuts, `Esc` to go back and `q` to quit.
-
-Set `GIT_MQ_UI_READ_ONLY=1 git mq ui` to disable queue and worktree mutations from the keyboard in all layouts. Press `v` to cycle through the overview, the swimlanes shown below and the classic split view.
+- `1–5` switch views (Dashboard, Queue, Worktrees, Recent, Backlog) and `v` cycles layouts (overview, swimlanes, split).
+- `/` filters, `Enter` inspects a job, `B` opens BEP details, and `?` lists all shortcuts.
+- Set `GIT_MQ_UI_READ_ONLY=1 git mq ui` to disable mutating actions from the keyboard.
 
 <img alt="Animated demo of git mq ui showing Mission Control Swimlanes stepping across ACTIVE worktrees, VERIFYING batch #42, LANDED commits, OPEN/FAIL items, the Decisions overlay, and toggling to the Classic 2-column view" src="docs/ui-demo.svg" width="974">
 
-## Sandboxed execution (optional add-on)
+## Sandboxed execution (optional)
 
-Local execution is the default; opt in via `[executor] kind = "cmd"` to isolate untrusted builds in disposable Firecracker microVMs over `AF_VSOCK` with no network, no host credentials, and a read-only remote build cache proxy. See [Executor Protocol](docs/executor-protocol.md) and [`examples/firecracker-kvm/`](examples/firecracker-kvm/README.md).
+Builds run locally by default. Set `[executor] kind = "cmd"` to isolate untrusted builds in disposable Firecracker microVMs over `AF_VSOCK` with no network, no host credentials, and a read-only build cache proxy. See [Executor Protocol](docs/executor-protocol.md) and [`examples/firecracker-kvm/`](examples/firecracker-kvm/README.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/firecracker-dark.svg">
@@ -58,9 +56,9 @@ Local execution is the default; opt in via `[executor] kind = "cmd"` to isolate 
   <img alt="Single Linux KVM merge-queue host architecture: agents submit PRs into host /repo/.git refs/mq/queue/*; git-mq drain holds SSH and cache keys on the host, restores fresh ~0.58 s copy-on-write Firecracker MicroVMs over host-local vsock with no eth0, no creds, RO cache, and SIGKILL, optionally dispatches compile and test work to a remote build cluster through a read-only vsock cache proxy (0 B PR cache writes), bisects failures into <= 2 KB cards, pushes passing commits to origin/main, and warms snapshots and remote cache post-merge" src="docs/firecracker-light.svg" width="1060">
 </picture>
 
-## [wip] GitHub PR integration (optional add-on)
+## GitHub PR integration (WIP, optional)
 
-Local CLI/MCP workflows need no external forge; opt in via `mq-gh-bridge` to drive `git-mq` from GitHub's native **Approve** and **Enable auto-merge** buttons via NAT-friendly polling or HMAC-SHA256 webhooks while keeping `git-mq` the sole writer to `main`. See [`examples/github-bridge/`](examples/github-bridge/README.md).
+Local CLI and MCP workflows do not need GitHub. To use `git-mq` with GitHub PRs, run `mq-gh-bridge` to trigger merges from GitHub's **Approve** and **Enable auto-merge** buttons via polling or HMAC-SHA256 webhooks while keeping `git-mq` as the sole writer to `main`. See [`examples/github-bridge/`](examples/github-bridge/README.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/github-bridge-dark.svg">
@@ -68,22 +66,22 @@ Local CLI/MCP workflows need no external forge; opt in via `mq-gh-bridge` to dri
   <img alt="git-mq GitHub PR integration diagram showing the 3-piece Ruleset contract, Poll and HMAC-SHA256 Webhook triggers into mq-gh-bridge and git-mq drain, --no-ff CAS push to origin/main, native Merged PR closure, and <= 2 KB failure card posting" src="docs/github-bridge-light.svg" width="1060">
 </picture>
 
+## Copy-on-Write worktrees (optional)
+
+On APFS, Btrfs, or ReFS, `git-mq` can use [`git-twig`](https://github.com/leostera/git-twig) for fast copy-on-write worktrees instead of `git worktree add`:
+
+```toml
+[worktrees]
+backend = "twig" # "git" (default) | "twig" | "auto" (or MQ_WORKTREE_BACKEND)
+```
+
+If `git-twig` is not installed or the filesystem does not support CoW, `git-mq` falls back to `git worktree add`.
+
 ## Documentation
 
 | Guide | Covers |
 |---|---|
 | [Agents & Worktrees](docs/agents-and-worktrees.md) | `AGENTS.md` template, MCP (`git mq mcp`), stacked `git mq wt`, warm `pool_size` slots |
-
-### Optional CoW Worktrees (`git-twig`)
-
-Want near-instant, space-saving Copy-on-Write worktrees on APFS / Btrfs / ReFS? Huge shoutout to [`leostera/git-twig`](https://github.com/leostera/git-twig) — `git-mq` supports it as an opt-in worktree backend (defaulting to standard `git worktree add`):
-
-```toml
-[worktrees]
-backend = "twig" # "git" (default) | "twig" | "auto" (or override via MQ_WORKTREE_BACKEND)
-```
-
-When `git-twig` is unavailable or unsupported on a filesystem, `git-mq` falls back cleanly to `git worktree add`.
 | [Failures & Stacks](docs/failures-and-stacks.md) | Bisection, `<= 2 KB` failure card JSON, and `StackOwnership` TTL rules |
 | [Configuration & Impact Scoping](docs/configuration.md) | `.mq.toml`, `[impact]` build-graph scoping, `[executor]`, hooks, `queue_sync` |
 | [Executor Protocol](docs/executor-protocol.md) | JSON v1 `ExecutorRequestV1` / `ExecutorResponseV1` wire spec and trust-tier attestation |
