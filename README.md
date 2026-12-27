@@ -1,6 +1,5 @@
 # git-mq - the git-native merge-queue
 
-[![CI](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml/badge.svg)](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Thousands of PRs/hr with ~40 ms merge-queue overhead.
