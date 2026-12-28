@@ -838,3 +838,126 @@ pub mod group_keys {
         d.deserialize_map(Keys)
     }
 }
+
+/// Scheduler lane for per-lane Google SRE 4 Golden Signals (Latency, Traffic, Errors, Saturation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneKind {
+    FastScoped,
+    HeavyScoped,
+    Barrier,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LaneStats {
+    pub batches: u64,
+    pub merged_prs: u64,
+    pub failed_batches: u64,
+    pub verify_secs_sum: f64,
+    pub wait_secs_sum: f64,
+}
+
+impl LaneStats {
+    pub fn avg_verify_secs(&self) -> f64 {
+        if self.batches == 0 {
+            0.0
+        } else {
+            self.verify_secs_sum / self.batches as f64
+        }
+    }
+
+    pub fn avg_wait_secs(&self) -> f64 {
+        if self.batches == 0 {
+            0.0
+        } else {
+            self.wait_secs_sum / self.batches as f64
+        }
+    }
+}
+
+/// Per-lane SRE Golden Signals persisted/displayed by `git-mq`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LaneGoldenMetrics {
+    pub fast: LaneStats,
+    pub heavy: LaneStats,
+    pub barrier: LaneStats,
+    /// Fast-lane batches that exceeded `false_fast_threshold_secs` (default 60s),
+    /// indicating early cutoff did not fire as expected.
+    pub false_fast_batches: u64,
+    /// Items promoted via `SeedTier::Overdue` (starvation saturation alarm).
+    pub overdue_promotions: u64,
+}
+
+impl LaneGoldenMetrics {
+    pub fn record_batch(
+        &mut self,
+        lane: LaneKind,
+        merged_prs: u64,
+        failed: bool,
+        verify_secs: f64,
+        wait_secs: f64,
+        overdue_promoted: bool,
+    ) {
+        if overdue_promoted {
+            self.overdue_promotions += 1;
+        }
+        if lane == LaneKind::FastScoped && verify_secs > 60.0 {
+            self.false_fast_batches += 1;
+        }
+        let slot = match lane {
+            LaneKind::FastScoped => &mut self.fast,
+            LaneKind::HeavyScoped => &mut self.heavy,
+            LaneKind::Barrier => &mut self.barrier,
+        };
+        slot.batches += 1;
+        slot.merged_prs += merged_prs;
+        if failed {
+            slot.failed_batches += 1;
+        }
+        slot.verify_secs_sum += verify_secs;
+        slot.wait_secs_sum += wait_secs;
+    }
+
+    pub fn fast_lane_share(&self) -> f64 {
+        let total = self.fast.merged_prs + self.heavy.merged_prs + self.barrier.merged_prs;
+        if total == 0 {
+            0.0
+        } else {
+            self.fast.merged_prs as f64 / total as f64
+        }
+    }
+
+    pub fn format_summary(&self) -> String {
+        format!(
+            "lanes: fast={:.1}s ({:.0}% PRs, false_fast={}) heavy={:.1}s barrier={:.1}s overdue={}",
+            self.fast.avg_verify_secs(),
+            self.fast_lane_share() * 100.0,
+            self.false_fast_batches,
+            self.heavy.avg_verify_secs(),
+            self.barrier.avg_verify_secs(),
+            self.overdue_promotions,
+        )
+    }
+}
+
+#[cfg(test)]
+mod lane_golden_metrics_tests {
+    use super::*;
+
+    #[test]
+    fn records_four_golden_signals_and_false_fast_alarm() {
+        let mut m = LaneGoldenMetrics::default();
+        m.record_batch(LaneKind::FastScoped, 4, false, 18.5, 2.0, false);
+        m.record_batch(LaneKind::FastScoped, 2, false, 75.0, 3.0, false); // false-fast (>60s)
+        m.record_batch(LaneKind::HeavyScoped, 4, true, 120.3, 45.0, true); // overdue promotion
+
+        assert_eq!(m.false_fast_batches, 1);
+        assert_eq!(m.overdue_promotions, 1);
+        assert_eq!(m.heavy.failed_batches, 1);
+        assert!((m.fast_lane_share() - 0.6).abs() < 1e-6);
+        let s = m.format_summary();
+        assert!(s.contains("false_fast=1"));
+        assert!(s.contains("overdue=1"));
+        assert!(s.contains("60% PRs"));
+    }
+}
