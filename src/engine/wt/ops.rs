@@ -147,6 +147,11 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
         (None, None) => (None, main_root.join(&cfg.worktrees.dir).join(&opts.name)),
     };
 
+    if let Some(parent_dir) = wt_path.parent() {
+        fs::create_dir_all(parent_dir)?;
+    }
+    ensure_worktrees_excluded(repo, &cfg.worktrees.dir);
+
     let branch = format!("wt/{}", opts.name);
     if slot_name.is_some() && wt_path.join(".git").exists() {
         clean_slot_worktree(&wt_path, cfg.worktrees.clean_ignored)
@@ -833,5 +838,86 @@ pub fn sync_leased_worktree(
                 next_action,
             })
         }
+    }
+}
+
+/// Ensure a repo-relative worktrees directory (default `.worktrees`) is ignored
+/// in `<common_dir>/info/exclude` so `git mq wt new` never dirties root `main`.
+fn ensure_worktrees_excluded(repo: &GitRepo, worktrees_dir: &str) {
+    let trimmed = worktrees_dir.trim().trim_start_matches("./").trim_end_matches('/');
+    if trimmed.is_empty()
+        || std::path::Path::new(trimmed).is_absolute()
+        || trimmed.starts_with("..")
+    {
+        return;
+    }
+    let exclude_path = repo.common_dir().join("info").join("exclude");
+    if let Some(parent) = exclude_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
+    let entry = format!("{trimmed}/");
+    let already = existing.lines().any(|line| {
+        let l = line.trim().trim_start_matches('/');
+        l == trimmed || l == entry
+    });
+    if already {
+        return;
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&entry);
+    updated.push('\n');
+    let _ = fs::write(&exclude_path, updated);
+}
+
+#[cfg(test)]
+mod ergonomics_tests {
+    use super::*;
+    use crate::engine::sync::latest_target_sha;
+
+    #[test]
+    fn ensure_worktrees_excluded_is_idempotent_and_skips_absolute_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        GitRepo::run_git(root, &["init", "-b", "main"]).unwrap();
+        let repo = GitRepo::discover(root).unwrap();
+
+        ensure_worktrees_excluded(&repo, ".worktrees");
+        ensure_worktrees_excluded(&repo, ".worktrees/");
+        ensure_worktrees_excluded(&repo, "/tmp/external-wt");
+
+        let exclude = fs::read_to_string(repo.common_dir().join("info/exclude")).unwrap();
+        assert_eq!(exclude.lines().filter(|l| *l == ".worktrees/").count(), 1);
+        assert!(!exclude.contains("/tmp/external-wt"));
+    }
+
+    #[test]
+    fn latest_target_sha_prefers_local_main_when_strictly_ahead_of_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        GitRepo::run_git(root, &["init", "-b", "main"]).unwrap();
+        GitRepo::run_git(root, &["config", "user.name", "Test"]).unwrap();
+        GitRepo::run_git(root, &["config", "user.email", "test@example.com"]).unwrap();
+        fs::write(root.join("a.txt"), "1").unwrap();
+        GitRepo::run_git(root, &["add", "a.txt"]).unwrap();
+        GitRepo::run_git(root, &["commit", "-m", "c1"]).unwrap();
+        let c1 = GitRepo::run_git(root, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        // Simulate origin/main stuck at c1 while local main advances to c2.
+        GitRepo::run_git(root, &["update-ref", "refs/remotes/origin/main", &c1]).unwrap();
+        fs::write(root.join("a.txt"), "2").unwrap();
+        GitRepo::run_git(root, &["commit", "-am", "c2"]).unwrap();
+        let c2 = GitRepo::run_git(root, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        let repo = GitRepo::discover(root).unwrap();
+        assert_eq!(latest_target_sha(&repo, Some("origin"), "main"), c2);
+
+        // When origin/main is strictly ahead of local main, prefer origin/main.
+        GitRepo::run_git(root, &["update-ref", "refs/remotes/origin/main", &c2]).unwrap();
+        GitRepo::run_git(root, &["reset", "--hard", &c1]).unwrap();
+        assert_eq!(latest_target_sha(&repo, Some("origin"), "main"), c2);
     }
 }

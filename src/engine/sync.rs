@@ -116,15 +116,21 @@ pub fn spawn_hook_detached_envs_clean(
     Ok(())
 }
 
-/// Resolve the newest known target SHA (preferring fetched remote tracking ref).
+/// Resolve the newest known target SHA (preferring fetched remote tracking ref,
+/// unless local `refs/heads/<target>` is strictly ahead of it).
 pub fn latest_target_sha(repo: &GitRepo, remote: Option<&str>, target_branch: &str) -> String {
+    let local = repo.rev_parse_opt(&format!("refs/heads/{target_branch}"));
     if let Some(rem) = remote {
-        if let Some(sha) = repo.rev_parse_opt(&format!("refs/remotes/{rem}/{target_branch}")) {
-            return sha;
+        if let Some(rem_sha) = repo.rev_parse_opt(&format!("refs/remotes/{rem}/{target_branch}")) {
+            if let Some(ref local_sha) = local {
+                if local_sha != &rem_sha && repo.is_ancestor(&rem_sha, local_sha) {
+                    return local_sha.clone();
+                }
+            }
+            return rem_sha;
         }
     }
-    repo.rev_parse_opt(&format!("refs/heads/{target_branch}"))
-        .unwrap_or_default()
+    local.unwrap_or_default()
 }
 
 /// Rebase the current clean worktree onto the latest target branch tip (or dynamic parent base

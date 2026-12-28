@@ -792,6 +792,10 @@ fn cmd_failures(
                 "FAIL {} [{}] gate={}: {}\nrepro: {}",
                 rep.item_id, rep.reason, rep.gate, rep.summary, rep.retry_command
             );
+            let tail = rep.tail.trim();
+            if !tail.is_empty() {
+                println!("tail:\n{tail}");
+            }
         }
         return Ok(0);
     }
