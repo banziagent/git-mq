@@ -891,6 +891,13 @@ enum SeedTier {
     BarrierOrUnknown = 3,
 }
 
+fn is_fast_lane_impact(imp: &ItemImpact, policy: &ImpactSchedulePolicy) -> bool {
+    imp.mode == ImpactMode::Scoped
+        && (imp.fast_lane
+            || (policy.fast_lane_max_targets > 0
+                && imp.verify.len() <= policy.fast_lane_max_targets))
+}
+
 fn classify_seed_tier(
     item: &QueueItem,
     impact: Option<&ItemImpact>,
@@ -903,8 +910,7 @@ fn classify_seed_tier(
     }
     match impact {
         Some(imp) if imp.mode == ImpactMode::Scoped => {
-            if policy.fast_lane_max_targets > 0 && imp.verify.len() <= policy.fast_lane_max_targets
-            {
+            if is_fast_lane_impact(imp, policy) {
                 SeedTier::FastScoped
             } else {
                 SeedTier::HeavyScoped
@@ -970,10 +976,7 @@ fn admit_impact_batch(
 
     let seed_imp = impacts.get(&seed.id);
     let batch_is_barrier = !is_scoped_item(seed_imp);
-    let fast_lane_seed = policy.fast_lane_max_targets > 0
-        && seed_imp.is_some_and(|i| {
-            i.mode == ImpactMode::Scoped && i.verify.len() <= policy.fast_lane_max_targets
-        });
+    let fast_lane_seed = seed_imp.is_some_and(|i| is_fast_lane_impact(i, policy));
     let mut batch_verify: HashSet<&str> = seed_imp
         .map(|i| i.verify.iter().map(String::as_str).collect())
         .unwrap_or_default();
@@ -1030,6 +1033,7 @@ fn admit_impact_batch(
             let marginal_cost = c_imp.verify.len().saturating_sub(overlap);
 
             if fast_lane_seed
+                && !c_imp.fast_lane
                 && item.priority <= seed.priority
                 && batch_verify.len().saturating_add(marginal_cost) > policy.fast_lane_max_targets
             {

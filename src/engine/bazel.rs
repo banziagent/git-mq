@@ -428,6 +428,7 @@ fn analyze_single_bazel_change(
             reason: None,
             affected: Vec::new(),
             verify: always_verify.iter().cloned().collect(),
+            fast_lane: false,
         });
     }
 
@@ -480,6 +481,7 @@ fn analyze_single_bazel_change(
             reason: None,
             affected: Vec::new(),
             verify: always_verify.iter().cloned().collect(),
+            fast_lane: false,
         });
     }
 
@@ -538,6 +540,7 @@ fn analyze_single_bazel_change(
         reason: None,
         affected: affected.into_iter().collect(),
         verify: verify.into_iter().collect(),
+        fast_lane: false,
     })
 }
 

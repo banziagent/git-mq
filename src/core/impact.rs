@@ -59,6 +59,11 @@ pub struct ItemImpact {
     /// Targets that must build/test for this change.
     #[serde(default)]
     pub verify: Vec<String>,
+    /// Optional explicit fast-lane hint from an external classifier (e.g. `carnage classify-diff`
+    /// reporting `isolated` blast radius so body-only edits batch in the fast lane even when
+    /// `verify.len() > fast_lane_max_targets`).
+    #[serde(default)]
+    pub fast_lane: bool,
 }
 
 impl ItemImpact {
@@ -73,6 +78,7 @@ impl ItemImpact {
             reason: Some(reason.into()),
             affected: Vec::new(),
             verify: Vec::new(),
+            fast_lane: false,
         }
     }
 
@@ -361,6 +367,7 @@ mod tests {
                 "//site:smoke_test".into(),
                 "//crates/starlift-audit:repo_legal_audit_test".into(),
             ],
+            fast_lane: false,
         };
         let win32 = ItemImpact {
             mode: ImpactMode::Scoped,
@@ -371,6 +378,7 @@ mod tests {
                 "//crates/win32-host:win32_host_test".into(),
                 "//crates/starlift-audit:repo_legal_audit_test".into(),
             ],
+            fast_lane: false,
         };
         // Universal audit is only in `verify`, NOT `affected`, so site vs win32 are independent!
         assert!(are_independent(
@@ -398,6 +406,7 @@ mod tests {
                 "//crates/win32-host:win32_host_test".into(),
             ],
             verify: vec![],
+            fast_lane: false,
         };
         let d = overlap_detail(
             &["crates/common/src/lib.rs".into()],
