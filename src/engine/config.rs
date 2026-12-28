@@ -217,6 +217,9 @@ pub struct ImpactConfig {
     pub bazel_delta_bin: Option<String>,
     /// Optional Bazel query expression passed via `--query` to `bazel-delta mq-impact`.
     pub bazel_delta_query: Option<String>,
+    /// Optional external classifier command (e.g. `carnage classify-diff --base {base} --head {head}`)
+    /// that prints `isolated` (or JSON `{"blast_radius":"isolated"}`) to promote a scoped item to `fast_lane`.
+    pub classify_cmd: Option<String>,
     /// Extra path globs that force `barrier` mode.
     pub barrier_paths: Vec<String>,
     /// Extra target IDs included in every scoped `verify` set.
@@ -246,6 +249,7 @@ impl Default for ImpactConfig {
             bazel_bin: None,
             bazel_delta_bin: None,
             bazel_delta_query: None,
+            classify_cmd: None,
             barrier_paths: Vec::new(),
             always_verify: Vec::new(),
             exclude_affected: Vec::new(),

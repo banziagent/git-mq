@@ -402,6 +402,31 @@ pub(crate) fn record_impact_fallback(
     );
 }
 
+/// Run an optional `[impact] classify_cmd` (e.g. `carnage classify-diff --base {base} --head {head}`)
+/// in `worktree` with `MQ_BASE_SHA` and `MQ_HEAD_SHA` set. Returns `true` only when the command
+/// exits 0 and prints `isolated` (or JSON containing `"blast_radius":"isolated"`). Fails closed to `false`.
+pub fn run_classify_cmd(cmd_template: &str, worktree: &Path, base_sha: &str, head_sha: &str) -> bool {
+    let expanded = cmd_template
+        .replace("{base}", base_sha)
+        .replace("{head}", head_sha);
+    let Ok(out) = Command::new("sh")
+        .arg("-c")
+        .arg(&expanded)
+        .current_dir(worktree)
+        .env("MQ_BASE_SHA", base_sha)
+        .env("MQ_HEAD_SHA", head_sha)
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let trimmed = stdout.trim();
+    trimmed == "isolated" || trimmed.contains("\"blast_radius\":\"isolated\"")
+}
+
 /// Pluggable build-graph impact analyzer (`cmd`, `bazel-delta`, `bazel`, or fail-closed `barrier`).
 pub trait ImpactAnalyzer: Send + Sync {
     fn name(&self) -> &'static str;
