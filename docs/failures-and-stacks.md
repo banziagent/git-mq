@@ -21,6 +21,8 @@
 
 3. The submitter owns the failure during `owner_ttl_secs` (`1800`s by default; see [Stacks & ownership](#stacks--ownership)). `git mq submit --wait` exits `1` with the card, `[hooks] on_fail` can invoke a fixer (`git mq fix <id>`), and `git mq claim --next` picks up only abandoned or expired items.
 
+See [`docs/cards/README.md`](cards/README.md) for all card schemas and [`docs/cards/quarantined.md`](cards/quarantined.md) for the full `quarantined` failure card specification.
+
 ## Stacks & ownership
 
 Each quarantined item keeps a single owner until fixed, cancelled, or reaped. Model-checked in [`formal/tla/StackOwnership.tla`](../formal/tla/StackOwnership.tla).

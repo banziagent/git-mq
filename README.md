@@ -83,6 +83,7 @@ If `git-twig` is not installed or the filesystem does not support CoW, `git-mq` 
 |---|---|
 | [Agents & Worktrees](docs/agents-and-worktrees.md) | `AGENTS.md` template, MCP (`git mq mcp`), stacked `git mq wt`, warm `pool_size` slots |
 | [Failures & Stacks](docs/failures-and-stacks.md) | Bisection, `<= 2 KB` failure card JSON, and `StackOwnership` TTL rules |
+| [JSON Cards](docs/cards/README.md) | Quarantined, abandoned worktree, preflight/overlap, sync, claim, and fix card schemas |
 | [Configuration & Impact Scoping](docs/configuration.md) | `.mq.toml`, `[impact]` build-graph scoping, `[executor]`, hooks, `queue_sync` |
 | [Executor Protocol](docs/executor-protocol.md) | JSON v1 `ExecutorRequestV1` / `ExecutorResponseV1` wire spec and trust-tier attestation |
 | [Firecracker KVM Sandbox](examples/firecracker-kvm/README.md) | `mq-fc-executor`, guest `/sbin/init` agent, RBE vsock proxy, live KVM harness |
