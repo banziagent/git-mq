@@ -468,6 +468,7 @@ fn scoped(verify: &[&str]) -> ItemImpact {
         reason: None,
         affected: v.clone(),
         verify: v,
+        fast_lane: false,
     }
 }
 
@@ -478,6 +479,7 @@ fn barrier() -> ItemImpact {
         reason: Some("structural".into()),
         affected: Vec::new(),
         verify: Vec::new(),
+        fast_lane: false,
     }
 }
 
@@ -654,6 +656,7 @@ fn sim5_stochastic_50_commit_mixed_workload_with_stacks_and_failures() {
                 reason: None,
                 affected: heavy.clone(),
                 verify: heavy,
+                fast_lane: false,
             }
         } else {
             let pool = &scoped_pools[rng.next_usize(scoped_pools.len())];
@@ -712,6 +715,7 @@ fn sim6_auto_drain_coalesce_batches_burst_and_cuts_rbe_compute() {
                     reason: None,
                     affected: heavy.clone(),
                     verify: heavy.clone(),
+                    fast_lane: false,
                 },
                 fail_targets: Vec::new(),
             });
@@ -1073,6 +1077,7 @@ impl OvertakeSim {
                 reason: None,
                 affected: targets.iter().map(|s| (*s).to_string()).collect(),
                 verify: targets.iter().map(|s| (*s).to_string()).collect(),
+                fast_lane: false,
             }
         };
         self.impacts.insert(id.into(), imp);
