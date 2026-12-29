@@ -323,11 +323,21 @@ pub fn compact_with_limits(path: &Path, keep_recent: usize, max_age_secs: u64, n
     let Ok(file) = fs::File::open(path) else {
         return;
     };
-    let events: Vec<MetricsEvent> = BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|l| serde_json::from_str::<MetricsEvent>(l.trim()).ok())
-        .collect();
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut events = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if let Ok(ev) = serde_json::from_str::<MetricsEvent>(line.trim()) {
+                    events.push(ev);
+                }
+            }
+            Err(_) => return,
+        }
+    }
 
     if events.len() <= keep_recent {
         return;
@@ -344,62 +354,74 @@ pub fn compact_with_limits(path: &Path, keep_recent: usize, max_age_secs: u64, n
         if !is_rollup && idx >= min_keep_idx && ts >= cutoff {
             kept.push(ev);
         } else {
-            let entry = rollups.entry(event_repo(&ev).to_string()).or_default();
+            let repo = event_repo(&ev);
+            let entry = match rollups.get_mut(repo) {
+                Some(entry) => entry,
+                None => rollups.entry(repo.to_owned()).or_default(),
+            };
             apply_event_counts(entry, &ev);
         }
     }
 
     let tmp_path = path.with_extension(format!("jsonl.tmp.{}", std::process::id()));
-    let Ok(mut out) = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp_path) else {
+    let Ok(out) = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp_path)
+    else {
         return;
     };
-    for (repo, r) in rollups {
-        let ev = MetricsEvent::Rollup {
-            ts: now,
-            repo,
-            submits: r.submits,
-            stacked_submits: r.stacked_submits,
-            batches: r.batches,
-            landed: r.landed,
-            quarantined: r.quarantined,
-            conflicts: r.conflicts,
-            bisects: r.bisects,
-            claims: r.claims,
-            fixes_dispatched: r.fixes_dispatched,
-            fixes_completed: r.fixes_completed,
-            fixes_failed: r.fixes_failed,
-            wt_created: r.wt_created,
-            wt_stacked: r.wt_stacked,
-            wt_pruned: r.wt_pruned,
-            wt_archived: r.wt_archived,
-            wt_reaped: r.wt_reaped,
-            scoped_batches: r.scoped_batches,
-            full_batches: r.full_batches,
-            barrier_structural: r.barrier_structural,
-            barrier_mq_tag: r.barrier_mq_tag,
-            barrier_module_ref: r.barrier_module_ref,
-            barrier_untracked: r.barrier_untracked,
-            barrier_error_or_timeout: r.barrier_error_or_timeout,
-            total_verify_calls: r.total_verify_calls,
-            scope_quarantines: r.scope_quarantines,
-            gate_retries: r.gate_retries,
-            coalesce_waits: r.coalesce_waits,
-            coalesce_hits: r.coalesce_hits,
-            scoped_targets_sum: r.scoped_targets_sum,
-            bazel_delta_snapshot_hits: r.bazel_delta_snapshot_hits,
-            bazel_delta_snapshot_misses: r.bazel_delta_snapshot_misses,
-            impact_fallbacks: r.impact_fallbacks,
-        };
-        if let Ok(line) = serde_json::to_string(&ev) {
-            let _ = writeln!(out, "{line}");
+    let mut writer = std::io::BufWriter::with_capacity(64 * 1024, out);
+    let events = rollups.into_iter().map(|(repo, r)| MetricsEvent::Rollup {
+        ts: now,
+        repo,
+        submits: r.submits,
+        stacked_submits: r.stacked_submits,
+        batches: r.batches,
+        landed: r.landed,
+        quarantined: r.quarantined,
+        conflicts: r.conflicts,
+        bisects: r.bisects,
+        claims: r.claims,
+        fixes_dispatched: r.fixes_dispatched,
+        fixes_completed: r.fixes_completed,
+        fixes_failed: r.fixes_failed,
+        wt_created: r.wt_created,
+        wt_stacked: r.wt_stacked,
+        wt_pruned: r.wt_pruned,
+        wt_archived: r.wt_archived,
+        wt_reaped: r.wt_reaped,
+        scoped_batches: r.scoped_batches,
+        full_batches: r.full_batches,
+        barrier_structural: r.barrier_structural,
+        barrier_mq_tag: r.barrier_mq_tag,
+        barrier_module_ref: r.barrier_module_ref,
+        barrier_untracked: r.barrier_untracked,
+        barrier_error_or_timeout: r.barrier_error_or_timeout,
+        total_verify_calls: r.total_verify_calls,
+        scope_quarantines: r.scope_quarantines,
+        gate_retries: r.gate_retries,
+        coalesce_waits: r.coalesce_waits,
+        coalesce_hits: r.coalesce_hits,
+        scoped_targets_sum: r.scoped_targets_sum,
+        bazel_delta_snapshot_hits: r.bazel_delta_snapshot_hits,
+        bazel_delta_snapshot_misses: r.bazel_delta_snapshot_misses,
+        impact_fallbacks: r.impact_fallbacks,
+    });
+    for ev in events.chain(kept) {
+        if serde_json::to_writer(&mut writer, &ev).is_err() || writer.write_all(b"\n").is_err() {
+            drop(writer);
+            let _ = fs::remove_file(&tmp_path);
+            return;
         }
     }
-    for ev in kept {
-        if let Ok(line) = serde_json::to_string(&ev) {
-            let _ = writeln!(out, "{line}");
-        }
+    if writer.flush().is_err() || writer.get_ref().sync_all().is_err() {
+        drop(writer);
+        let _ = fs::remove_file(&tmp_path);
+        return;
     }
-    let _ = out.sync_all();
+    drop(writer);
     let _ = fs::rename(&tmp_path, path);
 }
 
