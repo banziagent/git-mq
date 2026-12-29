@@ -928,6 +928,14 @@ fn is_overdue(item: &QueueItem, policy: &ImpactSchedulePolicy, now_secs: u64) ->
     policy.max_defer_secs > 0 && now_secs.saturating_sub(item.submitted_at) >= policy.max_defer_secs
 }
 
+type PackKey<'a> = (
+    std::cmp::Reverse<crate::core::state::Priority>,
+    usize,
+    std::cmp::Reverse<usize>,
+    u64,
+    &'a str,
+);
+
 fn admit_impact_batch(
     prep: &PreparedSchedule<'_>,
     limit: usize,
@@ -980,14 +988,6 @@ fn admit_impact_batch(
     let mut batch_verify: HashSet<&str> = seed_imp
         .map(|i| i.verify.iter().map(String::as_str).collect())
         .unwrap_or_default();
-
-    type PackKey<'a> = (
-        std::cmp::Reverse<crate::core::state::Priority>,
-        usize,
-        std::cmp::Reverse<usize>,
-        u64,
-        &'a str,
-    );
 
     while chosen.len() < limit {
         let mut best: Option<(&QueueItem, PackKey<'_>)> = None;

@@ -506,6 +506,10 @@ impl QueueState {
 
     /// Remove intentionally cancelled/replaced items once no live watcher or active dependent references them.
     pub fn prune_cancelled_items(&mut self, mut is_watcher_alive: impl FnMut(&str) -> bool) -> usize {
+        self.prune_cancelled_items_inner(&mut is_watcher_alive)
+    }
+
+    fn prune_cancelled_items_inner(&mut self, is_watcher_alive: &mut dyn FnMut(&str) -> bool) -> usize {
         for item in &self.items {
             if matches!(item.state, ItemState::Quarantined(QuarantineReason::Cancelled)) {
                 if let Some(next) = item.replacement_id() {

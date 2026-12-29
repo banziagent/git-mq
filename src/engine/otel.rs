@@ -360,6 +360,17 @@ pub struct StageSpan<'a> {
     done: bool,
 }
 
+struct PendingBatch {
+    batch_number: u64,
+    trace_id: String,
+    root_span_id: String,
+    parent_span_id: Option<String>,
+    root_links: Vec<(String, String)>,
+    otlp_path: PathBuf,
+    upstream_endpoint: Option<String>,
+    spooler: Option<OtlpSpooler>,
+}
+
 impl BatchTracer {
     /// Start tracing a batch, spawning a loopback OTLP spooler for child processes.
     pub fn start(
@@ -368,6 +379,15 @@ impl BatchTracer {
         repo_name: impl Into<String>,
         item_traceparents: &[String],
     ) -> Self {
+        let batch = Self::prepare_batch(logs_dir, batch_number, item_traceparents);
+        Self::start_inner(batch, repo_name.into())
+    }
+
+    fn prepare_batch(
+        logs_dir: &Path,
+        batch_number: u64,
+        item_traceparents: &[String],
+    ) -> PendingBatch {
         let (trace_id, parent_span_id) = current_env_traceparent()
             .and_then(|tp| parse_traceparent(&tp))
             .map(|(t, p)| (t, Some(p)))
@@ -384,17 +404,30 @@ impl BatchTracer {
             .filter(|s| !s.trim().is_empty());
         let spooler = OtlpSpooler::start(traces_dir, upstream_endpoint.clone());
 
-        let tracer = Self {
+        PendingBatch {
             batch_number,
-            repo_name: repo_name.into(),
             trace_id,
             root_span_id,
             parent_span_id,
-            root_start_ns: now_unix_nanos(),
             root_links,
             otlp_path,
             upstream_endpoint,
             spooler,
+        }
+    }
+
+    fn start_inner(batch: PendingBatch, repo_name: String) -> Self {
+        let tracer = Self {
+            batch_number: batch.batch_number,
+            repo_name,
+            trace_id: batch.trace_id,
+            root_span_id: batch.root_span_id,
+            parent_span_id: batch.parent_span_id,
+            root_start_ns: now_unix_nanos(),
+            root_links: batch.root_links,
+            otlp_path: batch.otlp_path,
+            upstream_endpoint: batch.upstream_endpoint,
+            spooler: batch.spooler,
             spans: Mutex::new(Vec::new()),
             finished: AtomicBool::new(false),
         };

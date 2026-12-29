@@ -303,14 +303,14 @@ fn append_line(path: &Path, line: &str) {
     }
 }
 
-pub fn compact_with_limits(path: &Path, keep_recent: usize, max_age_secs: u64, now: u64) {
-    struct UnlockOnDrop(fs::File);
-    impl Drop for UnlockOnDrop {
-        fn drop(&mut self) {
-            let _ = self.0.unlock();
-        }
+struct UnlockOnDrop(fs::File);
+impl Drop for UnlockOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
+}
 
+pub fn compact_with_limits(path: &Path, keep_recent: usize, max_age_secs: u64, now: u64) {
     let lock_path = path.with_extension("jsonl.lock");
     let Ok(lock_file) = OpenOptions::new().create(true).write(true).truncate(false).open(&lock_path) else {
         return;

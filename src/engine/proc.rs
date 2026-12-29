@@ -296,9 +296,20 @@ pub fn run_json_plugin<Req: Serialize, Resp: DeserializeOwned>(
     req: &Req,
 ) -> Result<Resp> {
     let payload = serde_json::to_vec(req)?;
+    let out = run_json_plugin_raw(cmd_str, cwd, capture_stem, timeout_secs, &payload)?;
+    serde_json::from_slice(&out.stdout).with_context(|| invalid_plugin_response(cmd_str, &out))
+}
+
+fn run_json_plugin_raw(
+    cmd_str: &str,
+    cwd: &Path,
+    capture_stem: &Path,
+    timeout_secs: u64,
+    payload: &[u8],
+) -> Result<IsolatedOutput> {
     let mut cmd = shell_command(cmd_str);
     cmd.current_dir(cwd);
-    let out = run_isolated(&mut cmd, capture_stem, Some(&payload), timeout_secs, false)
+    let out = run_isolated(&mut cmd, capture_stem, Some(payload), timeout_secs, false)
         .with_context(|| format!("failed executing external command '{cmd_str}'"))?;
 
     if out.timed_out {
@@ -322,16 +333,18 @@ pub fn run_json_plugin<Req: Serialize, Resp: DeserializeOwned>(
         );
     }
 
-    serde_json::from_slice(&out.stdout).with_context(|| {
-        let out_s = String::from_utf8_lossy(&out.stdout);
-        let err_s = String::from_utf8_lossy(&out.stderr);
-        format!(
-            "invalid JSON response from '{}': stdout='{}' stderr='{}'",
-            cmd_str,
-            out_s.trim(),
-            err_s.trim()
-        )
-    })
+    Ok(out)
+}
+
+fn invalid_plugin_response(cmd_str: &str, out: &IsolatedOutput) -> String {
+    let out_s = String::from_utf8_lossy(&out.stdout);
+    let err_s = String::from_utf8_lossy(&out.stderr);
+    format!(
+        "invalid JSON response from '{}': stdout='{}' stderr='{}'",
+        cmd_str,
+        out_s.trim(),
+        err_s.trim()
+    )
 }
 
 #[cfg(all(test, unix))]

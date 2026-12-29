@@ -83,15 +83,30 @@ pub fn update_state<F, R>(
 where
     F: FnOnce(&mut QueueState) -> Result<R>,
 {
-    let _state_lock = StateLock::acquire_blocking(paths)?;
-    let mut state = strict_state(paths, repo, target_branch, target_sha, default_batch_size)?;
+    let (_state_lock, mut state) =
+        begin_update(paths, repo, target_branch, target_sha, default_batch_size)?;
     let result = mutate(&mut state)?;
+    finish_update(paths, repo, &mut state).map(|()| result)
+}
+
+fn begin_update(
+    paths: &MqPaths,
+    repo: &GitRepo,
+    target_branch: &str,
+    target_sha: &str,
+    default_batch_size: usize,
+) -> Result<(StateLock, QueueState)> {
+    let lock = StateLock::acquire_blocking(paths)?;
+    let state = strict_state(paths, repo, target_branch, target_sha, default_batch_size)?;
+    Ok((lock, state))
+}
+
+fn finish_update(paths: &MqPaths, repo: &GitRepo, state: &mut QueueState) -> Result<()> {
     state.prune_cancelled_items(|id| crate::engine::fixer::active_watcher_pid(&paths.root, id).is_some());
     state.repo_name = repo.repo_name();
     state.paused = paths.is_paused();
     state.updated_at = now_unix();
-    save_state(paths, &state)?;
-    Ok(result)
+    save_state(paths, state)
 }
 
 /// Atomically toggle the queue paused sentinel and sync `state.json` under `StateLock`.
