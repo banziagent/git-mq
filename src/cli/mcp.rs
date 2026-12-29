@@ -203,6 +203,17 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "mq_who",
+            "description": "Look up which queue item, group, and agent session produced a landed commit.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["rev"],
+                "properties": {
+                    "rev": { "type": "string" }
+                }
+            }
+        },
+        {
             "name": "mq_cancel",
             "description": "Cancel a queued item by id.",
             "inputSchema": {
@@ -439,6 +450,14 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
             let mut payload = serde_json::to_value(&item)?;
             payload["cascaded"] = json!(cascaded);
             Ok(payload)
+        }
+        "mq_who" => {
+            let rev = args
+                .get("rev")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing required argument 'rev'"))?;
+            let rep = crate::engine::queue::lookup_who(repo, paths, rev)?;
+            Ok(serde_json::to_value(&rep)?)
         }
         "mq_wt_new" => {
             let wt_name = args

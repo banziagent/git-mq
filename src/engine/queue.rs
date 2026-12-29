@@ -37,15 +37,103 @@ pub struct SubmitOptions {
 
 /// Structured error returned when `git mq submit` rejects a conflicting branch during preflight.
 #[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
-#[error(
-    "preflight merge conflict against {target_branch} in {}: {next_action}",
-    conflicted_files.join(", ")
-)]
+#[error("{}", self.format_message())]
 pub struct PreflightConflictError {
     pub target_branch: String,
     pub target_sha: String,
     pub conflicted_files: Vec<String>,
     pub next_action: String,
+}
+
+impl PreflightConflictError {
+    fn format_message(&self) -> String {
+        if self.conflicted_files.is_empty() {
+            format!(
+                "preflight merge conflict against {}: {}",
+                self.target_branch, self.next_action
+            )
+        } else {
+            format!(
+                "preflight merge conflict against {} in {}: {}",
+                self.target_branch,
+                self.conflicted_files.join(", "),
+                self.next_action
+            )
+        }
+    }
+}
+
+/// On-demand commit attribution result returned by `git mq who <rev>`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WhoReport {
+    pub status: String,
+    pub sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+}
+
+/// Resolve `rev` to a commit SHA and look up the matching `git-mq` queue item in `state.json`.
+/// Returns `status = "external"` if no recorded item matches `rev`.
+pub fn lookup_who(repo: &GitRepo, paths: &MqPaths, rev: &str) -> Result<WhoReport> {
+    let sha = repo
+        .rev_parse(rev)
+        .with_context(|| format!("cannot resolve commit '{rev}'"))?;
+    let state = load_state(paths, repo, "", "", 4);
+    let matched = state
+        .items
+        .iter()
+        .rev()
+        .find(|it| it.landed_sha.as_deref() == Some(sha.as_str()))
+        .or_else(|| state.items.iter().rev().find(|it| it.sha == sha));
+    if let Some(it) = matched {
+        Ok(WhoReport {
+            status: "matched".into(),
+            sha,
+            item_id: Some(it.id.clone()),
+            slug: Some(it.slug.clone()),
+            state: Some(it.state.label().into()),
+            branch: Some(it.branch.clone()),
+            group: it.group.clone(),
+            submitted_by: it.submitted_by.clone(),
+            session: it.session.clone(),
+            origin_session: it.origin_session.clone(),
+            after: it.after.clone(),
+            finished_at: it.finished_at,
+        })
+    } else {
+        Ok(WhoReport {
+            status: "external".into(),
+            sha,
+            item_id: None,
+            slug: None,
+            state: None,
+            branch: None,
+            group: None,
+            submitted_by: None,
+            session: None,
+            origin_session: None,
+            after: Vec::new(),
+            finished_at: None,
+        })
+    }
 }
 
 /// Advisory warning when a submitted commit edits files also touched by an in-flight item.
@@ -897,15 +985,20 @@ pub fn record_landed(
     batch_number: u64,
     sub: &[QueueItem],
     candidate_sha: &str,
+    applied_shas: &std::collections::HashMap<String, String>,
     verify_secs: f64,
     state: &mut QueueState,
 ) {
     let fin = now_unix();
     state.target_sha = candidate_sha.to_string();
     for it in sub {
+        let item_landed_sha = applied_shas
+            .get(&it.id)
+            .map(String::as_str)
+            .unwrap_or(candidate_sha);
         if let Some(rec) = state.items.iter_mut().find(|x| x.id == it.id) {
             rec.state = ItemState::Landed;
-            rec.landed_sha = Some(candidate_sha.to_string());
+            rec.landed_sha = Some(item_landed_sha.to_string());
             rec.finished_at = Some(fin);
             rec.verify_secs = Some(verify_secs);
         }
@@ -919,7 +1012,7 @@ pub fn record_landed(
                 task_id: it.task_id.clone(),
                 state: Some(ItemState::Landed.label().into()),
                 batch_number: Some(batch_number),
-                sha: Some(candidate_sha.to_string()),
+                sha: Some(item_landed_sha.to_string()),
                 duration_secs: Some(verify_secs),
                 detail: None,
             },
@@ -1028,7 +1121,9 @@ pub(super) fn quarantine_item(
         )
     };
     let what = match detail.reason {
-        QuarantineReason::RebaseConflict => format!("Resolve the rebase conflict on {short_base}"),
+        QuarantineReason::RebaseConflict => format!(
+            "Resolve the rebase conflict on {short_base} (inspect with `git log --oneline {short_sha}..{short_base} -- <file>` and `git mq who <sha>`)"
+        ),
         QuarantineReason::DepCycle => "Break the --after dependency cycle".to_string(),
         _ => format!("Fix failing gate '{}'", detail.gate),
     };
@@ -1075,6 +1170,7 @@ pub(super) fn quarantine_item(
         owner: owner.clone(),
         owner_expires_at: Some(owner_expires_at),
         blocked: blocked.clone(),
+        conflicted_files: detail.conflicted_files.clone(),
     };
 
     let json = report.to_bounded_json();

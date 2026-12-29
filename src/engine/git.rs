@@ -175,7 +175,7 @@ impl GitRepo {
         head_sha: &str,
         base_sha: Option<&str>,
     ) -> Result<PreflightResult> {
-        let mut args: Vec<&str> = vec!["merge-tree", "--write-tree", "--name-only"];
+        let mut args: Vec<&str> = vec!["merge-tree", "--write-tree", "--name-only", "-z"];
         if let Some(base) = base_sha {
             args.push("--merge-base");
             args.push(base);
@@ -198,14 +198,12 @@ impl GitRepo {
             return Ok(PreflightResult::Skipped);
         }
 
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let mut files = parse_merge_tree_conflicts(&stdout);
+        let files = parse_merge_tree_conflicts_z(&out.stdout);
         if files.is_empty() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             if stderr.contains("unknown option") || stderr.contains("usage:") {
                 return Ok(PreflightResult::Skipped);
             }
-            files.push("(unknown conflicted file)".into());
         }
         Ok(PreflightResult::Conflict { files })
     }
@@ -1168,32 +1166,46 @@ impl GitRepo {
 }
 
 fn conflicted_files(wt_path: &Path) -> Vec<String> {
-    GitRepo::run_git(wt_path, &["diff", "--name-only", "--diff-filter=U"])
-        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(ToOwned::to_owned).collect())
-        .unwrap_or_default()
+    let Ok(out) = Command::new("git")
+        .current_dir(wt_path)
+        .args(["diff", "--name-only", "--diff-filter=U", "-z"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_nul_paths(&out.stdout)
 }
 
-/// Parse conflicted file paths from `git merge-tree --write-tree --name-only` stdout.
-/// Format: line 0 = tree OID, lines 1..blank = conflicted file names, after blank = info messages.
-fn parse_merge_tree_conflicts(stdout: &str) -> Vec<String> {
+/// Parse NUL-delimited file paths from `git ... -z` output without trimming whitespace in filenames.
+fn parse_nul_paths(raw: &[u8]) -> Vec<String> {
     let mut files = Vec::new();
-    for line in stdout.lines().skip(1) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
+    for part in raw.split(|&b| b == 0) {
+        if part.is_empty() {
+            continue;
         }
-        if !files.iter().any(|f| f == trimmed) {
-            files.push(trimmed.to_string());
+        let path = String::from_utf8_lossy(part).into_owned();
+        if !files.iter().any(|f| f == &path) {
+            files.push(path);
         }
     }
-    if files.is_empty() {
-        for line in stdout.lines() {
-            if let Some(idx) = line.find("Merge conflict in ") {
-                let path = line[idx + "Merge conflict in ".len()..].trim();
-                if !path.is_empty() && !files.iter().any(|f| f == path) {
-                    files.push(path.to_string());
-                }
-            }
+    files
+}
+
+/// Parse conflicted file paths from `git merge-tree --write-tree --name-only -z` stdout.
+/// Format: NUL-separated fields where field 0 is the tree OID, fields 1..empty are exact
+/// conflicted file paths, followed by an empty field and informational messages.
+fn parse_merge_tree_conflicts_z(raw: &[u8]) -> Vec<String> {
+    let mut files = Vec::new();
+    for part in raw.split(|&b| b == 0).skip(1) {
+        if part.is_empty() {
+            break;
+        }
+        let path = String::from_utf8_lossy(part).into_owned();
+        if !files.iter().any(|f| f == &path) {
+            files.push(path);
         }
     }
     files
@@ -1208,6 +1220,26 @@ fn is_lease_or_race_error(stderr: &str) -> bool {
         || lower.contains("cannot lock ref")
 }
 
+
+#[cfg(test)]
+mod conflict_parse_tests {
+    use super::{parse_merge_tree_conflicts_z, parse_nul_paths};
+
+    #[test]
+    fn parse_nul_paths_preserves_spaces_and_deduplicates() {
+        let raw = b"src/a b.rs\0  leading.rs\0src/a b.rs\0\0";
+        assert_eq!(parse_nul_paths(raw), vec!["src/a b.rs", "  leading.rs"]);
+    }
+
+    #[test]
+    fn parse_merge_tree_conflicts_z_stops_at_empty_separator() {
+        let raw = b"deadbeef0000\0src/file one.rs\0src/two.rs\0\0Auto-merging src/two.rs\0";
+        assert_eq!(
+            parse_merge_tree_conflicts_z(raw),
+            vec!["src/file one.rs", "src/two.rs"]
+        );
+    }
+}
 
 #[cfg(test)]
 mod twig_backend_tests {

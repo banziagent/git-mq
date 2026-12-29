@@ -63,6 +63,9 @@ pub struct FailureReport {
     /// Queued items held (blocked) behind this failure.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked: Vec<String>,
+    /// Structured list of conflicting file paths (for `rebase_conflict`). Never truncated mid-path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicted_files: Vec<String>,
 }
 
 /// Truncate `s` to at most `max_bytes` on a valid UTF-8 character boundary.
@@ -104,20 +107,23 @@ impl FailureReport {
 
         // First cap long free-text fields generously, keeping next_action untruncated unless
         // even a stripped card exceeds MAX_FAILURE_JSON_BYTES.
-        // Tuple: (summary_lim, tail_lim, action_lim, diff_stat_lim, max_commits, commit_line_lim)
-        let budgets: &[(usize, usize, usize, usize, usize, usize)] = &[
-            (280, 900, usize::MAX, 320, 8, 80),
-            (200, 600, usize::MAX, 220, 6, 72),
-            (160, 350, usize::MAX, 160, 5, 64),
-            (120, 180, usize::MAX, 120, 4, 56),
-            (96, 80, usize::MAX, 80, 3, 48),
-            (64, 0, usize::MAX, 48, 2, 40),
-            (48, 0, usize::MAX, 0, 0, 0),
-            (32, 0, 96, 0, 0, 0),
+        // Tuple: (summary_lim, tail_lim, action_lim, diff_stat_lim, max_commits, commit_line_lim, max_conflicted_files)
+        const MAX_CONFLICTED_FILES_BYTES: usize = 384;
+        let budgets: &[(usize, usize, usize, usize, usize, usize, usize)] = &[
+            (280, 900, usize::MAX, 320, 8, 80, 8),
+            (200, 600, usize::MAX, 220, 6, 72, 8),
+            (160, 350, usize::MAX, 160, 5, 64, 6),
+            (120, 180, usize::MAX, 120, 4, 56, 4),
+            (96, 80, usize::MAX, 80, 3, 48, 2),
+            (64, 0, usize::MAX, 48, 2, 40, 0),
+            (48, 0, usize::MAX, 0, 0, 0, 0),
+            (32, 0, 96, 0, 0, 0, 0),
         ];
 
+        report.conflicted_files =
+            bounded_complete_paths(&self.conflicted_files, 8, MAX_CONFLICTED_FILES_BYTES);
         let mut json = Vec::with_capacity(MAX_FAILURE_JSON_BYTES);
-        for &(sum_lim, tail_lim, act_lim, diff_lim, max_commits, commit_lim) in budgets {
+        for &(sum_lim, tail_lim, act_lim, diff_lim, max_commits, commit_lim, max_cfiles) in budgets {
             // All budgets shrink monotonically, so each pass can reuse the previous fields.
             report
                 .summary
@@ -136,6 +142,7 @@ impl FailureReport {
             for commit in &mut report.commits {
                 commit.truncate(commit.floor_char_boundary(commit_lim));
             }
+            report.conflicted_files.truncate(max_cfiles);
             json.clear();
             if serde_json::to_writer(&mut json, &report).is_ok()
                 && json.len() <= MAX_FAILURE_JSON_BYTES
@@ -151,6 +158,7 @@ impl FailureReport {
         report.tail.clear();
         report.diff_stat = None;
         report.commits.clear();
+        report.conflicted_files.clear();
         report.deps.truncate(4);
         report.dependents.truncate(4);
         report.blocked.truncate(4);
@@ -163,6 +171,7 @@ impl FailureReport {
         report.slug = truncate_utf8(&self.slug, 64);
         report.gate = truncate_utf8(&self.gate, 48);
         report.submitted_by = self.submitted_by.as_deref().map(|s| truncate_utf8(s, 64));
+        report.owner = self.owner.as_deref().map(|s| truncate_utf8(s, 64));
         report.session = self.session.as_deref().map(|s| truncate_utf8(s, 160));
         report.origin_session = self.origin_session.as_deref().map(|s| truncate_utf8(s, 160));
         report.worktree_path = self.worktree_path.as_deref().map(|s| truncate_utf8(s, 160));
@@ -176,10 +185,76 @@ impl FailureReport {
         report.deps.clear();
         report.dependents.clear();
         report.blocked.clear();
-        serde_json::to_string(&report).unwrap_or_else(|_| {
-            r#"{"schema_version":1,"kind":"quarantined","reason":"unknown","summary":"failure report truncated"}"#.into()
-        })
+        if let Ok(json) = serde_json::to_string(&report) {
+            if json.len() <= MAX_FAILURE_JSON_BYTES {
+                return json;
+            }
+        }
+        // Guaranteed-valid minimal fallback that always fits within MAX_FAILURE_JSON_BYTES
+        // even under worst-case JSON escaping.
+        let minimal = FailureReport {
+            schema_version: 1,
+            kind: if self.kind.is_empty() {
+                default_card_kind()
+            } else {
+                truncate_utf8(&self.kind, 32)
+            },
+            item_id: truncate_utf8(&self.item_id, 64),
+            slug: truncate_utf8(&self.slug, 64),
+            sha: truncate_utf8(&self.sha, 40),
+            base_sha: truncate_utf8(&self.base_sha, 40),
+            reason: self.reason,
+            gate: truncate_utf8(&self.gate, 32),
+            exit_code: self.exit_code,
+            summary: "failure report truncated".into(),
+            tail: String::new(),
+            retry_command: String::new(),
+            next_action: String::new(),
+            log_path: String::new(),
+            failed_ref: String::new(),
+            submitted_by: None,
+            session: None,
+            origin_session: None,
+            worktree_path: None,
+            branch: None,
+            lease_id: None,
+            deps: Vec::new(),
+            dependents: Vec::new(),
+            commits: Vec::new(),
+            diff_stat: None,
+            timestamp: self.timestamp,
+            owner: None,
+            owner_expires_at: self.owner_expires_at,
+            blocked: Vec::new(),
+            conflicted_files: Vec::new(),
+        };
+        serde_json::to_string(&minimal)
+            .ok()
+            .filter(|j| j.len() <= MAX_FAILURE_JSON_BYTES)
+            .unwrap_or_else(|| {
+                r#"{"schema_version":1,"kind":"quarantined","item_id":"","slug":"","sha":"","base_sha":"","reason":"unknown","gate":"","exit_code":null,"summary":"failure report truncated","tail":"","retry_command":"","next_action":"","log_path":"","failed_ref":"","timestamp":0}"#.into()
+            })
     }
+}
+
+/// Keep complete file paths up to `max_items` and within `max_json_bytes` of serialized JSON.
+/// Never truncates an individual path string.
+fn bounded_complete_paths(paths: &[String], max_items: usize, max_json_bytes: usize) -> Vec<String> {
+    if max_items == 0 || paths.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut bytes = 2usize; // "[]"
+    for path in paths.iter().take(max_items) {
+        let encoded_len = serde_json::to_string(path).map(|s| s.len()).unwrap_or(path.len() + 2);
+        let sep = if out.is_empty() { 0 } else { 1 };
+        if bytes + sep + encoded_len > max_json_bytes {
+            break;
+        }
+        bytes += sep + encoded_len;
+        out.push(path.clone());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -232,6 +307,7 @@ mod tests {
             owner: None,
             owner_expires_at: None,
             blocked: Vec::new(),
+            conflicted_files: Vec::new(),
         };
         let json = huge.to_bounded_json();
         assert!(json.len() <= MAX_FAILURE_JSON_BYTES, "len was {}", json.len());
@@ -277,10 +353,76 @@ mod tests {
             owner: None,
             owner_expires_at: None,
             blocked: Vec::new(),
+            conflicted_files: Vec::new(),
         };
         let json = card.to_bounded_json();
         assert!(json.len() <= MAX_FAILURE_JSON_BYTES);
         let parsed: FailureReport = serde_json::from_str(&json).expect("valid json");
         assert_eq!(parsed.next_action, long_action);
+    }
+
+    #[test]
+    fn conflicted_files_never_truncated_mid_path_and_strict_2kb_enforced_under_escaping() {
+        let paths: Vec<String> = (0..12)
+            .map(|i| format!("src/engine/very_long_module_name_{i}/file_{i}.rs"))
+            .collect();
+        let card = FailureReport {
+            schema_version: 1,
+            kind: CARD_KIND_QUARANTINED.into(),
+            item_id: "item-conflict".into(),
+            slug: "item-conflict".into(),
+            sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            base_sha: "fedcba9876543210fedcba9876543210fedcba98".into(),
+            reason: QuarantineReason::RebaseConflict,
+            gate: "rebase".into(),
+            exit_code: None,
+            summary: "rebase conflict in 12 files".into(),
+            tail: String::new(),
+            retry_command: "git mq sync && git mq submit --replaces item-conflict --wait".into(),
+            next_action: "Resolve the rebase conflict.".into(),
+            log_path: String::new(),
+            failed_ref: "refs/mq/failed/item-conflict".into(),
+            submitted_by: None,
+            session: None,
+            origin_session: None,
+            worktree_path: None,
+            branch: None,
+            lease_id: None,
+            deps: Vec::new(),
+            dependents: Vec::new(),
+            commits: Vec::new(),
+            diff_stat: None,
+            timestamp: 1_700_000_000,
+            owner: Some("agent".into()),
+            owner_expires_at: Some(1_700_001_800),
+            blocked: Vec::new(),
+            conflicted_files: paths.clone(),
+        };
+        let json = card.to_bounded_json();
+        assert!(json.len() <= MAX_FAILURE_JSON_BYTES);
+        let parsed: FailureReport = serde_json::from_str(&json).expect("valid json");
+        assert!(!parsed.conflicted_files.is_empty());
+        assert!(parsed.conflicted_files.len() <= 8);
+        for p in &parsed.conflicted_files {
+            assert!(paths.contains(p), "path was truncated or altered: {p}");
+        }
+
+        // Worst-case escaping + unbounded owner must still fit <= 2048 bytes and deserialize cleanly.
+        let escaped = "\x01\"\\".repeat(200);
+        let hostile = FailureReport {
+            owner: Some(escaped.clone()),
+            submitted_by: Some(escaped.clone()),
+            session: Some(escaped.clone()),
+            origin_session: Some(escaped.clone()),
+            worktree_path: Some(escaped.clone()),
+            retry_command: escaped.clone(),
+            log_path: escaped.clone(),
+            failed_ref: escaped.clone(),
+            ..card
+        };
+        let json = hostile.to_bounded_json();
+        assert!(json.len() <= MAX_FAILURE_JSON_BYTES, "len was {}", json.len());
+        let parsed: FailureReport = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(parsed.schema_version, 1);
     }
 }

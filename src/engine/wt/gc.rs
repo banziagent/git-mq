@@ -760,6 +760,7 @@ fn write_abandoned_card(
         owner: None,
         owner_expires_at: None,
         blocked: Vec::new(),
+        conflicted_files: Vec::new(),
     };
 
     let json = report.to_bounded_json();

@@ -84,6 +84,7 @@ pub struct BatchFailDetail {
     pub base_sha: String,
     pub failed_targets: Vec<String>,
     pub passed_targets: Vec<String>,
+    pub conflicted_files: Vec<String>,
 }
 
 /// Resolve whether remote sync should be used for the target branch (`origin/main`).
@@ -732,16 +733,21 @@ fn verify_and_land_sub_batch(
         vec![("git_mq.items".into(), sub.len().to_string())],
     );
     let mut candidate_sha = base_sha.clone();
+    let mut applied_shas: HashMap<String, String> = HashMap::new();
     for item in sub {
         match repo.apply_item(wt_path, &item.sha, item.base_sha.as_deref(), &trusted_cfg.queue.strategy) {
-            Ok(ApplyResult::Applied { head_sha, .. }) => candidate_sha = head_sha,
+            Ok(ApplyResult::Applied { head_sha, .. }) => {
+                applied_shas.insert(item.id.clone(), head_sha.clone());
+                candidate_sha = head_sha;
+            }
             Ok(ApplyResult::Conflict { files, stderr }) => {
                 apply_span.finish(false, vec![("git_mq.conflict".into(), "true".into())]);
                 if sub.len() == 1 {
                     quarantined_in_bisect.insert(item.id.clone());
                 }
                 let summary = if !files.is_empty() {
-                    format!("rebase conflict in {}", files.join(", "))
+                    let noun = if files.len() == 1 { "file" } else { "files" };
+                    format!("rebase conflict in {} {noun}", files.len())
                 } else if stderr.contains("stale base_sha") {
                     stderr.clone()
                 } else {
@@ -757,6 +763,7 @@ fn verify_and_land_sub_batch(
                     base_sha: base_sha.clone(),
                     failed_targets: Vec::new(),
                     passed_targets: Vec::new(),
+                    conflicted_files: files,
                 });
             }
             Err(e) => {
@@ -861,6 +868,7 @@ fn verify_and_land_sub_batch(
             base_sha: base_sha.clone(),
             failed_targets: fg.failed_targets,
             passed_targets: fg.passed_targets,
+            conflicted_files: Vec::new(),
         });
     }
 
@@ -914,7 +922,18 @@ fn verify_and_land_sub_batch(
         Ok(PushOutcome::Pushed) => {
             push_span.finish(true, Vec::new());
             let _ = update_state(paths, repo, target_branch, &candidate_sha, cfg.queue.batch_size, |state| {
-                record_landed(repo, paths, trusted_cfg, target_branch, batch_number, sub, &candidate_sha, dag.total_secs, state);
+                record_landed(
+                    repo,
+                    paths,
+                    trusted_cfg,
+                    target_branch,
+                    batch_number,
+                    sub,
+                    &candidate_sha,
+                    &applied_shas,
+                    dag.total_secs,
+                    state,
+                );
                 Ok(())
             });
             for it in sub {
@@ -1088,6 +1107,7 @@ fn fail_simple(reason: QuarantineReason, gate: &str, summary: String, base_sha: 
         base_sha: base_sha.to_string(),
         failed_targets: Vec::new(),
         passed_targets: Vec::new(),
+        conflicted_files: Vec::new(),
     })
 }
 
@@ -1446,6 +1466,7 @@ fn quarantine_dep_issues(
                 base_sha: base_sha.to_string(),
                 failed_targets: Vec::new(),
                 passed_targets: Vec::new(),
+                conflicted_files: Vec::new(),
             },
         )?;
         out.push(id.clone());
@@ -1791,6 +1812,7 @@ pub fn prune_old_logs(logs_dir: &std::path::Path, max_logs: usize) -> usize {
 struct SpecResult {
     base_sha: String,
     spec_sha: String,
+    applied_shas: HashMap<String, String>,
     verify_plan: VerifyPlan,
     items: Vec<QueueItem>,
     dag_secs: f64,
@@ -1913,12 +1935,16 @@ fn spawn_speculative_slot_b(
         }
 
         let mut spec_sha = candidate_sha.clone();
+        let mut spec_applied_shas: HashMap<String, String> = HashMap::new();
         for item in &selected {
             if cancel_bg.load(Ordering::Acquire) {
                 return None;
             }
             match repo.apply_item(spec_wt, &item.sha, item.base_sha.as_deref(), &spec_cfg.queue.strategy) {
-                Ok(ApplyResult::Applied { head_sha, .. }) => spec_sha = head_sha,
+                Ok(ApplyResult::Applied { head_sha, .. }) => {
+                    spec_applied_shas.insert(item.id.clone(), head_sha.clone());
+                    spec_sha = head_sha;
+                }
                 _ => return None,
             }
         }
@@ -1991,6 +2017,7 @@ fn spawn_speculative_slot_b(
         Some(SpecResult {
             base_sha: candidate_sha,
             spec_sha,
+            applied_shas: spec_applied_shas,
             verify_plan,
             items: selected,
             dag_secs: dag.total_secs,
@@ -2088,6 +2115,7 @@ fn try_commit_speculative_slot_b(
                     landed_batch_num,
                     &res.items,
                     &res.spec_sha,
+                    &res.applied_shas,
                     res.dag_secs,
                     state,
                 );

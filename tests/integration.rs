@@ -4621,3 +4621,117 @@ fn group_watch_cross_worktree_replacement_preserves_original_membership() {
     observe(&f, &["--group", "batch"], 0);
     observe(&f, &["--session", "source"], 0);
 }
+
+#[test]
+fn t49_conflict_card_lists_files_and_who_attributes_landed_commits() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "true"
+"#,
+    );
+
+    let initial_sha = git(&f.work, &["rev-parse", "HEAD"]);
+
+    // Two branches touch the same file (`shared.txt`), a third touches an unrelated file (`other.txt`).
+    f.commit_branch("feat-a", &[("shared.txt", "from agent A\n")]);
+    f.commit_branch("feat-c", &[("other.txt", "from agent C\n")]);
+    f.commit_branch("feat-b", &[("shared.txt", "from agent B\n")]);
+
+    // Land [feat-a, feat-c] together in ONE batch so we verify per-item landed_sha.
+    let sub_a = f.mq_json(&[
+        "submit",
+        "--branch",
+        "feat-a",
+        "--owner",
+        "agent-a",
+        "--group",
+        "card-alpha",
+        "--session",
+        "conversation://aaa",
+    ]);
+    let sub_c = f.mq_json(&[
+        "submit",
+        "--branch",
+        "feat-c",
+        "--owner",
+        "agent-c",
+        "--group",
+        "card-gamma",
+        "--session",
+        "conversation://ccc",
+    ]);
+    let id_a = sub_a["id"].as_str().unwrap().to_string();
+    let id_c = sub_c["id"].as_str().unwrap().to_string();
+
+    let drain1 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(drain1["landed"].as_array().unwrap().len(), 2);
+
+    // Fetch updated origin/main and check per-item attribution via `git mq who`.
+    git(&f.work, &["fetch", "origin", "main"]);
+    let tip_sha = git(&f.work, &["rev-parse", "origin/main"]);
+    let prev_sha = git(&f.work, &["rev-parse", "origin/main~1"]);
+    assert_ne!(tip_sha, prev_sha);
+
+    let who_a = f.mq_json(&["who", &prev_sha]);
+    assert_eq!(who_a["status"], "matched");
+    assert_eq!(who_a["item_id"], id_a);
+    assert_eq!(who_a["group"], "card-alpha");
+    assert_eq!(who_a["submitted_by"], "agent-a");
+    assert_eq!(who_a["session"], "conversation://aaa");
+
+    let who_c = f.mq_json(&["who", &tip_sha]);
+    assert_eq!(who_c["status"], "matched");
+    assert_eq!(who_c["item_id"], id_c);
+    assert_eq!(who_c["group"], "card-gamma");
+    assert_eq!(who_c["submitted_by"], "agent-c");
+    assert_eq!(who_c["session"], "conversation://ccc");
+
+    // Pre-existing commit not landed via git-mq reports "external".
+    let who_ext = f.mq_json(&["who", &initial_sha]);
+    assert_eq!(who_ext["status"], "external");
+    assert_eq!(who_ext["sha"], initial_sha);
+
+    // Submit feat-b bypassing preflight so it hits rebase_conflict during drain.
+    let sub_b = f.mq_json(&["submit", "--branch", "feat-b", "--no-preflight"]);
+    let id_b = sub_b["id"].as_str().unwrap().to_string();
+    let sha_b = sub_b["sha"].as_str().unwrap().to_string();
+
+    let drain2 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(drain2["quarantined"].as_array().unwrap().len(), 1);
+
+    let (code, raw_card, stderr) = f.mq(&["failures", "--latest", "--json"]);
+    assert_eq!(code, 0, "failures failed: {stderr}");
+    assert!(
+        raw_card.trim().len() <= 2048,
+        "failure card exceeded 2048 bytes: {}",
+        raw_card.trim().len()
+    );
+    let card: Value = serde_json::from_str(&raw_card).unwrap();
+    assert_eq!(card["item_id"], id_b);
+    assert_eq!(card["reason"], "rebase_conflict");
+    assert_eq!(card["summary"], "rebase conflict in 1 file");
+    assert_eq!(card["conflicted_files"], serde_json::json!(["shared.txt"]));
+    let next_action = card["next_action"].as_str().unwrap();
+    assert!(
+        next_action.contains("git log --oneline") && next_action.contains("git mq who <sha>"),
+        "next_action missing lookup hint: {next_action}"
+    );
+
+    // Follow the card's lookup flow: find landed commit touching conflicted_files, then call `git mq who`.
+    let base_sha = card["base_sha"].as_str().unwrap();
+    let range = format!("{sha_b}..{base_sha}");
+    let touching = git(&f.work, &["log", "--format=%H", &range, "--", "shared.txt"]);
+    let culprit_sha = touching.lines().next().expect("expected landed commit touching shared.txt");
+    let who_culprit = f.mq_json(&["who", culprit_sha]);
+    assert_eq!(who_culprit["status"], "matched");
+    assert_eq!(who_culprit["item_id"], id_a);
+    assert_eq!(who_culprit["group"], "card-alpha");
+    assert_eq!(who_culprit["session"], "conversation://aaa");
+}

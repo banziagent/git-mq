@@ -23,7 +23,7 @@ use crate::engine::impact::resolve_driver_binary;
 use crate::engine::lock::MqPaths;
 use crate::engine::metrics::{self, now_unix, MetricsEvent};
 use crate::engine::queue::{
-    cancel_item, retry_item, PreflightConflictError, SubmitOptions,
+    cancel_item, lookup_who, retry_item, PreflightConflictError, SubmitOptions,
 };
 use crate::engine::store::{load_failures, load_state, set_queue_paused};
 use crate::engine::sync::{latest_target_sha, run_daemon_loop, sync_worktree};
@@ -187,6 +187,7 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
             emit(&val, json, || format_impact_human(&val))?;
             Ok(0)
         }
+        Command::Who { rev } => cmd_who(&repo, &paths, &rev, json),
         Command::Trace(args) => cmd_trace(&paths, args, json),
         Command::Hook { action } => cmd_hook(&repo, &paths, action, json),
         Command::Worktree { action } => cmd_wt(&repo, &paths, action, json),
@@ -205,6 +206,33 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
             Ok(0)
         }
     }
+}
+
+fn cmd_who(repo: &GitRepo, paths: &MqPaths, rev: &str, json: bool) -> Result<i32> {
+    let rep = lookup_who(repo, paths, rev)?;
+    emit(&rep, json, || {
+        let short = &rep.sha[..8.min(rep.sha.len())];
+        if rep.status == "matched" {
+            let mut parts = vec![format!(
+                "{short} -> {} ({})",
+                rep.item_id.as_deref().unwrap_or("?"),
+                rep.state.as_deref().unwrap_or("?")
+            )];
+            if let Some(ref g) = rep.group {
+                parts.push(format!("group={g}"));
+            }
+            if let Some(ref who) = rep.submitted_by {
+                parts.push(format!("by={who}"));
+            }
+            if let Some(ref sess) = rep.session {
+                parts.push(format!("session={sess}"));
+            }
+            parts.join("  ")
+        } else {
+            format!("{short} -> external (not recorded in git-mq state)")
+        }
+    })?;
+    Ok(0)
 }
 
 fn cmd_init(repo: &GitRepo, verify_cmd: Option<&str>, force: bool, json: bool) -> Result<i32> {

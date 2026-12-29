@@ -48,6 +48,7 @@ Fields marked **Optional** use `#[serde(default, skip_serializing_if = "Option::
 | `owner` | `string` | Optional (`Option::is_none`) | Accountable owner of the quarantined item (existing `item.owner`, falling back to `submitted_by`). |
 | `owner_expires_at` | `number` (`u64`) | Optional (`Option::is_none`) | Unix timestamp (seconds) when the ownership window expires (`timestamp + max(owner_ttl_secs, 1)`). |
 | `blocked` | `string[]` | Optional (`Vec::is_empty`) | `Queued` descendant item IDs currently held behind this quarantined item. |
+| `conflicted_files` | `string[]` | Optional (`Vec::is_empty`) | Exact NUL-parsed conflicting file paths for `rebase_conflict`. Kept whole (never truncated mid-path) up to 8 paths / 384 bytes; dropped before `next_action`. |
 
 ## `QuarantineReason` Values
 
@@ -145,44 +146,41 @@ If tier 8 still exceeds `2048` bytes (for example, when paths or URIs are unusua
   "reason": "rebase_conflict",
   "gate": "rebase",
   "exit_code": null,
-  "summary": "rebase conflict in src/engine/drain.rs, src/core/state.rs",
+  "summary": "rebase conflict in 2 files",
   "tail": "CONFLICT (content): Merge conflict in src/engine/drain.rs\nCONFLICT (content): Merge conflict in src/core/state.rs",
   "retry_command": "git mq wt new fix-add-metrics --owner agent # cherry-pick 3c4d5e6f onto 7a6b5c4d, then: git mq submit --replaces add-metrics-3c4d5e6f --wait",
-  "next_action": "You own this failure until unix 1735435800. Resolve the rebase conflict on 7a6b5c4d, then `git mq submit --replaces add-metrics-3c4d5e6f --wait`; or `git mq cancel add-metrics-3c4d5e6f` (cascades to blocked items). Extend with `git mq claim add-metrics-3c4d5e6f`; if it lapses, a blocked waiter reaps it.",
+  "next_action": "You own this failure until unix 1735435800. Resolve the rebase conflict on 7a6b5c4d (inspect with `git log --oneline 3c4d5e6f..7a6b5c4d -- <file>` and `git mq who <sha>`), then `git mq submit --replaces add-metrics-3c4d5e6f --wait`; or `git mq cancel add-metrics-3c4d5e6f` (cascades to blocked items). Extend with `git mq claim add-metrics-3c4d5e6f`; if it lapses, a blocked waiter reaps it.",
   "log_path": "",
   "failed_ref": "refs/mq/failed/add-metrics-3c4d5e6f",
   "submitted_by": "worker-2",
   "branch": "add-metrics",
   "timestamp": 1735434000,
   "owner": "worker-2",
-  "owner_expires_at": 1735435800
+  "owner_expires_at": 1735435800,
+  "conflicted_files": [
+    "src/engine/drain.rs",
+    "src/core/state.rs"
+  ]
 }
 ```
 
-## Proposed: Irreducible Conflict Core
+## Commit Attribution (`git mq who`)
 
-> Status: **Proposed** (not yet implemented in `FailureReport` or `BatchFailDetail`).
-
-Today, `verify_and_land_sub_batch()` flattens `ApplyResult::Conflict { files, .. }` into the free-text `summary` string (`"rebase conflict in <file1>, <file2>"`) and discards the structured file list and landed-peer attribution. Agents must parse `summary` and run extra `git log` queries to understand what moved on `main`.
-
-This proposal adds three optional fields to `FailureReport` (`skip_serializing_if` when `None` or empty) to provide structured conflict attribution inside the existing 2 KB card budget:
-
-| Proposed Field | Rust / JSON Type | Description |
-| --- | --- | --- |
-| `previous_base_sha` | `Option<String>` (`string`) | The base `main` SHA the agent branched from (`item.base_sha` or merge-base at submission). Enables `git diff <previous_base_sha>..<base_sha> -- <file>` without guessing the old base. |
-| `conflicted_files` | `Vec<String>` (`string[]`) | Structured list of conflicting file paths from `ApplyResult::Conflict`. Eliminates parsing `summary`. |
-| `conflicted_with` | `Vec<ConflictPeer>` (`object[]`, max 3) | Up to 3 landed commits in `previous_base_sha..base_sha` that touched `conflicted_files`, or the passing peer `A` in a semantic bisect conflict where `[A, B]` failed together while `A` passed alone. |
-
-Each `ConflictPeer` entry has the shape:
+During drain, `git-mq` records each item's individual `landed_sha` in `state.json` and `events.jsonl`. When a conflicted agent needs the stack, group, or session behind a landed commit, it runs `git mq who <rev> --json` (or MCP `mq_who`).
 
 ```json
 {
+  "status": "matched",
   "sha": "7a6b5c4d3e2f1098a7b6c5d4e3f2a1b0c9d8e7f6",
-  "subject": "drain: record batch retry metrics",
-  "item_id": "batch-retries-7a6b5c4d"
+  "item_id": "batch-retries-7a6b5c4d",
+  "slug": "batch-retries",
+  "state": "landed",
+  "branch": "wt/batch-retries",
+  "group": "perf-wave-2",
+  "submitted_by": "worker-1",
+  "session": "conversation://7d972308-...",
+  "finished_at": 1735433900
 }
 ```
 
-- `sha` (`String`, required): Commit SHA of the conflicting landed change or semantic peer.
-- `subject` (`String`, required): First line of the commit message (truncated under the 2 KB budget).
-- `item_id` (`Option<String>`, optional): Queue item ID when the peer landed through `git-mq`; omitted for out-of-band commits pushed directly to the target branch.
+If the commit came from outside `git-mq` or expired from `state.json`, `WhoReport` returns `{"status": "external", "sha": "<full-sha>"}`.

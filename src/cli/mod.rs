@@ -137,6 +137,11 @@ pub enum Command {
         #[arg(long)]
         local_only: bool,
     },
+    /// Look up which queue item, group, and session produced a landed commit.
+    Who {
+        /// Commit SHA or revision to look up (e.g. HEAD~1 or 9f2a1c04).
+        rev: String,
+    },
     /// Inspect, diff, or open batch OTel + Bazel traces in `otel-explorer` (`ote`).
     Trace(TraceArgs),
     /// Manage the single-writer pre-push guard hook.
