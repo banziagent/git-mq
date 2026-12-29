@@ -506,38 +506,56 @@ impl QueueState {
 
     /// Remove intentionally cancelled/replaced items once no live watcher or active dependent references them.
     pub fn prune_cancelled_items(&mut self, mut is_watcher_alive: impl FnMut(&str) -> bool) -> usize {
+        self.prune_cancelled_items_inner(&mut is_watcher_alive)
+    }
+
+    fn prune_cancelled_items_inner(
+        &mut self,
+        is_watcher_alive: &mut dyn FnMut(&str) -> bool,
+    ) -> usize {
         for item in &self.items {
-            if matches!(item.state, ItemState::Quarantined(QuarantineReason::Cancelled)) {
+            if matches!(
+                item.state,
+                ItemState::Quarantined(QuarantineReason::Cancelled)
+            ) {
                 if let Some(next) = item.replacement_id() {
-                    self.replacements.insert(item.id.clone(), next.to_string());
+                    if let Some(current) = self.replacements.get_mut(&item.id) {
+                        if current != next {
+                            next.clone_into(current);
+                        }
+                    } else {
+                        self.replacements
+                            .insert(item.id.clone(), String::from(next));
+                    }
                 }
             }
         }
         // Rewrite active `Queued`/`Testing` dependents away from superseded IDs so replaced
         // tombstones can prune promptly without leaving stale `after` references behind.
         if !self.replacements.is_empty() {
+            let mut seen = HashSet::new();
+            let mut rewritten = Vec::new();
             for item in &mut self.items {
                 if matches!(item.state, ItemState::Queued | ItemState::Testing)
                     && item.after.iter().any(|d| self.replacements.contains_key(d))
                 {
-                    let mut rewritten = Vec::with_capacity(item.after.len());
-                    for dep in &item.after {
-                        let mut cur = dep.as_str();
-                        let mut seen = HashSet::new();
-                        while seen.insert(cur) {
-                            if let Some(nxt) = self.replacements.get(cur) {
-                                if nxt.as_str() != cur && nxt.as_str() != item.id.as_str() {
-                                    cur = nxt.as_str();
-                                    continue;
-                                }
+                    for mut dep in item.after.drain(..) {
+                        seen.clear();
+                        let mut current = &dep;
+                        while let Some((key, next)) = self.replacements.get_key_value(current) {
+                            if !seen.insert(key) || next == current || next == &item.id {
+                                break;
                             }
-                            break;
+                            current = next;
                         }
-                        if cur != item.id && !rewritten.iter().any(|e: &String| e == cur) {
-                            rewritten.push(cur.to_string());
+                        if current != &dep {
+                            dep = current.clone();
+                        }
+                        if dep != item.id && !rewritten.contains(&dep) {
+                            rewritten.push(dep);
                         }
                     }
-                    item.after = rewritten;
+                    std::mem::swap(&mut item.after, &mut rewritten);
                 }
             }
         }
@@ -549,24 +567,15 @@ impl QueueState {
             .collect();
         let before = self.items.len();
         self.items.retain(|i| {
-            let is_cancelled = matches!(i.state, ItemState::Quarantined(QuarantineReason::Cancelled));
+            let is_cancelled =
+                matches!(i.state, ItemState::Quarantined(QuarantineReason::Cancelled));
             if !is_cancelled {
                 return true;
             }
-            let keep = live_deps.contains(&i.id) || is_watcher_alive(&i.id);
-            if !keep {
-                if let Some(next) = i.replacement_id() {
-                    self.replacements.insert(i.id.clone(), next.to_string());
-                }
-            }
-            keep
+            live_deps.contains(&i.id) || is_watcher_alive(&i.id)
         });
         while self.replacements.len() > 512 {
-            if let Some(first) = self.replacements.keys().next().cloned() {
-                self.replacements.remove(&first);
-            } else {
-                break;
-            }
+            self.replacements.pop_first();
         }
         before.saturating_sub(self.items.len())
     }
@@ -617,12 +626,17 @@ pub fn peak_window_count(timestamps: &mut [u64], window_secs: u64) -> u64 {
     }
     timestamps.sort_unstable();
     let mut best = 0usize;
-    let mut left = 0usize;
-    for right in 0..timestamps.len() {
-        while timestamps[right].saturating_sub(timestamps[left]) > window_secs {
-            left += 1;
+    let mut left = timestamps.iter().peekable();
+    let mut count = 0usize;
+    for &right in timestamps.iter() {
+        count += 1;
+        while left
+            .next_if(|&&t| right.saturating_sub(t) > window_secs)
+            .is_some()
+        {
+            count -= 1;
         }
-        best = best.max(right - left + 1);
+        best = best.max(count);
     }
     best as u64
 }
@@ -633,8 +647,8 @@ fn active_span_secs(timestamps: &mut [u64], gap_cap_secs: u64) -> f64 {
     }
     timestamps.sort_unstable();
     let mut total = 0u64;
-    for pair in timestamps.windows(2) {
-        total += pair[1].saturating_sub(pair[0]).min(gap_cap_secs);
+    for &[start, end] in timestamps.array_windows::<2>() {
+        total += end.saturating_sub(start).min(gap_cap_secs);
     }
     total as f64
 }

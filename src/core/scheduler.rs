@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::core::impact::{are_independent, ImpactMode, ItemImpact};
@@ -227,22 +228,26 @@ pub struct DepResolver<'a> {
     by_id: HashMap<&'a str, &'a QueueItem>,
     pending_leases: HashSet<String>,
     landed_leases: HashSet<String>,
-    lease_to_item: HashMap<String, String>,
-    replacements: HashMap<String, String>,
+    lease_to_item: HashMap<Cow<'a, str>, Cow<'a, str>>,
+    replacements: HashMap<Cow<'a, str>, Cow<'a, str>>,
 }
 
-enum TargetHop {
-    LandedLease(String),
-    PendingLease(String),
-    Canonical(String),
-    Cycle(String),
+enum TargetHop<'a> {
+    LandedLease(&'a str),
+    PendingLease(&'a str),
+    Canonical(&'a str),
+    Cycle(&'a str),
 }
 
 impl<'a> DepResolver<'a> {
     pub fn new(items: &'a [QueueItem], leases: &LeaseDepContext) -> Self {
         let by_id: HashMap<&'a str, &'a QueueItem> =
             items.iter().map(|i| (i.id.as_str(), i)).collect();
-        let mut lease_to_item = leases.lease_to_item.clone();
+        let mut lease_to_item: HashMap<_, _> = leases
+            .lease_to_item
+            .iter()
+            .map(|(k, v)| (Cow::Owned(k.clone()), Cow::Owned(v.clone())))
+            .collect();
         let pending_leases = leases.pending_leases.clone();
         let landed_leases = leases.landed_leases.clone();
 
@@ -251,7 +256,7 @@ impl<'a> DepResolver<'a> {
         let mut best_by_lease: HashMap<&str, (bool, u64, &str)> = HashMap::new();
         for item in items {
             if let Some(ref lid) = item.lease_id {
-                if !lease_to_item.contains_key(lid)
+                if !lease_to_item.contains_key(lid.as_str())
                     && !pending_leases.contains(lid)
                     && !landed_leases.contains(lid)
                 {
@@ -266,19 +271,19 @@ impl<'a> DepResolver<'a> {
             }
         }
         for (lid, (_, _, item_id)) in best_by_lease {
-            lease_to_item.insert(lid.to_string(), item_id.to_string());
+            lease_to_item.insert(Cow::Borrowed(lid), Cow::Borrowed(item_id));
         }
 
         // Merge persisted tombstones (`leases.replacements`) with live `item.replacement_id()`.
-        let mut replacements: HashMap<String, String> = leases
+        let mut replacements: HashMap<Cow<'a, str>, Cow<'a, str>> = leases
             .replacements
             .iter()
             .filter(|(k, v)| !k.is_empty() && !v.is_empty() && k != v)
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, v)| (Cow::Owned(k.clone()), Cow::Owned(v.clone())))
             .collect();
         for item in items {
             if let Some(next) = item.replacement_id() {
-                replacements.insert(item.id.clone(), next.to_string());
+                replacements.insert(Cow::Borrowed(&item.id), Cow::Borrowed(next));
             }
         }
 
@@ -307,44 +312,50 @@ impl<'a> DepResolver<'a> {
 
     /// Follow lease-name -> item-id and `--replaces` chains to the terminal canonical ID,
     /// detecting replacement cycles cleanly.
-    fn hop_target(&self, raw_dep: &str) -> TargetHop {
+    fn hop_target<'b>(&'b self, raw_dep: &'b str) -> TargetHop<'b> {
         let mut cur = raw_dep;
         let mut seen: HashSet<&str> = HashSet::new();
         loop {
+            if self.is_landed_lease(cur) {
+                return TargetHop::LandedLease(cur);
+            }
+            if self.is_pending_lease(cur) {
+                return TargetHop::PendingLease(cur);
+            }
+            let next = self
+                .lease_to_item
+                .get(cur)
+                .map(AsRef::as_ref)
+                .filter(|&id| id != cur)
+                .or_else(|| {
+                    self.replacements
+                        .get(cur)
+                        .map(AsRef::as_ref)
+                        .filter(|&id| id != cur)
+                });
+            let Some(next) = next else {
+                return TargetHop::Canonical(cur);
+            };
             if !seen.insert(cur) {
                 // Replacement cycle: report the initial canonical entry of the cycle.
                 let start = self
                     .lease_to_item
                     .get(raw_dep)
-                    .map(String::as_str)
+                    .map(AsRef::as_ref)
                     .unwrap_or(raw_dep);
-                return TargetHop::Cycle(start.to_string());
+                return TargetHop::Cycle(start);
             }
-            if self.is_landed_lease(cur) {
-                return TargetHop::LandedLease(cur.to_string());
-            }
-            if self.is_pending_lease(cur) {
-                return TargetHop::PendingLease(cur.to_string());
-            }
-            if let Some(mapped) = self.lease_to_item.get(cur) {
-                if mapped.as_str() != cur {
-                    cur = mapped.as_str();
-                    continue;
-                }
-            }
-            if let Some(next) = self.replacements.get(cur) {
-                if next.as_str() != cur {
-                    cur = next.as_str();
-                    continue;
-                }
-            }
-            return TargetHop::Canonical(cur.to_string());
+            cur = next;
         }
     }
 
     /// Return the canonical target token for `dep` (following lease mappings and replacement
     /// chains, stopping cleanly if a replacement cycle is encountered).
     pub fn canonical_token(&self, dep: &str) -> String {
+        self.canonical_str(dep).to_owned()
+    }
+
+    fn canonical_str<'b>(&'b self, dep: &'b str) -> &'b str {
         match self.hop_target(dep) {
             TargetHop::LandedLease(s)
             | TargetHop::PendingLease(s)
@@ -357,11 +368,11 @@ impl<'a> DepResolver<'a> {
     pub fn has_after_cycle(&self, start_id: &str) -> bool {
         fn dfs<'b>(
             resolver: &'b DepResolver<'b>,
-            curr: &str,
-            visiting: &mut HashSet<String>,
-            visited: &mut HashSet<String>,
+            curr: &'b str,
+            visiting: &mut HashSet<&'b str>,
+            visited: &mut HashSet<&'b str>,
         ) -> bool {
-            if !visiting.insert(curr.to_string()) {
+            if !visiting.insert(curr) {
                 return true;
             }
             if let Some(item) = resolver.by_id.get(curr) {
@@ -375,7 +386,7 @@ impl<'a> DepResolver<'a> {
                             continue;
                         }
                         TargetHop::Canonical(next) => {
-                            if !visited.contains(&next) && dfs(resolver, &next, visiting, visited) {
+                            if !visited.contains(next) && dfs(resolver, next, visiting, visited) {
                                 return true;
                             }
                         }
@@ -383,7 +394,7 @@ impl<'a> DepResolver<'a> {
                 }
             }
             visiting.remove(curr);
-            visited.insert(curr.to_string());
+            visited.insert(curr);
             false
         }
         let mut visiting = HashSet::new();
@@ -401,12 +412,15 @@ impl<'a> DepResolver<'a> {
         quarantined_in_bisect: Option<&HashSet<String>>,
     ) -> DepResolution {
         match self.hop_target(dep) {
-            TargetHop::LandedLease(id) => DepResolution::Satisfied { canonical_id: id },
+            TargetHop::LandedLease(id) => DepResolution::Satisfied {
+                canonical_id: id.into(),
+            },
             TargetHop::PendingLease(id) => DepResolution::Pending {
-                canonical_id: id,
+                canonical_id: id.into(),
                 blocker: DepBlocker::PendingLease,
             },
             TargetHop::Cycle(cyc_id) => {
+                let cyc_id = String::from(cyc_id);
                 // If the replacement cycle consists of cancelled items (`c1 <-> c2` where `c1` was
                 // cancelled), treat it as an unreplaced cancelled ancestor for dependents, while
                 // direct `submit` validation can also detect self/cycle issues.
@@ -423,6 +437,7 @@ impl<'a> DepResolver<'a> {
                 }
             }
             TargetHop::Canonical(target) => {
+                let target = String::from(target);
                 if self_id.is_some_and(|sid| sid == target) {
                     return DepResolution::Cycle {
                         canonical_id: target,
@@ -485,16 +500,16 @@ impl<'a> DepResolver<'a> {
     }
 
     fn reaches_item(&self, start: &str, goal: &str) -> bool {
-        let mut stack = vec![start.to_string()];
+        let mut stack = vec![start];
         let mut seen = HashSet::new();
         while let Some(cur) = stack.pop() {
             if cur == goal {
                 return true;
             }
-            if !seen.insert(cur.clone()) {
+            if !seen.insert(cur) {
                 continue;
             }
-            let Some(item) = self.by_id.get(cur.as_str()) else {
+            let Some(item) = self.by_id.get(cur) else {
                 continue;
             };
             for dep in &item.after {
@@ -513,21 +528,22 @@ impl<'a> DepResolver<'a> {
         start: &str,
         quarantined_in_bisect: Option<&HashSet<String>>,
     ) -> Option<DepResolution> {
-        let mut stack: Vec<String> = vec![start.to_string()];
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut stack = vec![start];
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut first_hold: Option<DepResolution> = None;
 
         while let Some(cur) = stack.pop() {
-            if !seen.insert(cur.clone()) {
+            if !seen.insert(cur) {
                 continue;
             }
-            let Some(item) = self.by_id.get(cur.as_str()) else {
+            let Some(item) = self.by_id.get(cur) else {
                 continue;
             };
             for dep in &item.after {
                 match self.hop_target(dep) {
                     TargetHop::LandedLease(_) | TargetHop::PendingLease(_) => continue,
                     TargetHop::Cycle(cyc_id) => {
+                        let cyc_id = String::from(cyc_id);
                         if let Some(cit) = self.by_id.get(cyc_id.as_str()) {
                             if matches!(cit.state, ItemState::Quarantined(r) if r.is_cancellation())
                             {
@@ -542,32 +558,32 @@ impl<'a> DepResolver<'a> {
                         });
                     }
                     TargetHop::Canonical(resolved) => {
-                        if quarantined_in_bisect.is_some_and(|q| q.contains(&resolved)) {
+                        if quarantined_in_bisect.is_some_and(|q| q.contains(resolved)) {
                             first_hold.get_or_insert(DepResolution::Pending {
-                                canonical_id: resolved.clone(),
-                                blocker: DepBlocker::QuarantinedFailure(resolved),
+                                canonical_id: resolved.into(),
+                                blocker: DepBlocker::QuarantinedFailure(resolved.into()),
                             });
                             continue;
                         }
-                        match self.by_id.get(resolved.as_str()) {
+                        match self.by_id.get(resolved) {
                             None => {
                                 first_hold.get_or_insert(DepResolution::Missing {
-                                    canonical_id: resolved.clone(),
-                                    reason: MissingDepReason::Unknown(resolved),
+                                    canonical_id: resolved.into(),
+                                    reason: MissingDepReason::Unknown(resolved.into()),
                                 });
                             }
                             Some(anc) => match anc.state {
                                 ItemState::Landed => {}
                                 ItemState::Quarantined(r) if r.is_cancellation() => {
                                     return Some(DepResolution::Missing {
-                                        canonical_id: resolved.clone(),
-                                        reason: MissingDepReason::Cancelled(resolved),
+                                        canonical_id: resolved.into(),
+                                        reason: MissingDepReason::Cancelled(resolved.into()),
                                     });
                                 }
                                 ItemState::Quarantined(_) => {
                                     first_hold.get_or_insert(DepResolution::Pending {
-                                        canonical_id: resolved.clone(),
-                                        blocker: DepBlocker::QuarantinedFailure(resolved),
+                                        canonical_id: resolved.into(),
+                                        blocker: DepBlocker::QuarantinedFailure(resolved.into()),
                                     });
                                 }
                                 ItemState::Queued | ItemState::Testing => {
@@ -928,6 +944,14 @@ fn is_overdue(item: &QueueItem, policy: &ImpactSchedulePolicy, now_secs: u64) ->
     policy.max_defer_secs > 0 && now_secs.saturating_sub(item.submitted_at) >= policy.max_defer_secs
 }
 
+type PackKey<'a> = (
+    std::cmp::Reverse<crate::core::state::Priority>,
+    usize,
+    std::cmp::Reverse<usize>,
+    u64,
+    &'a str,
+);
+
 fn admit_impact_batch(
     prep: &PreparedSchedule<'_>,
     limit: usize,
@@ -980,14 +1004,6 @@ fn admit_impact_batch(
     let mut batch_verify: HashSet<&str> = seed_imp
         .map(|i| i.verify.iter().map(String::as_str).collect())
         .unwrap_or_default();
-
-    type PackKey<'a> = (
-        std::cmp::Reverse<crate::core::state::Priority>,
-        usize,
-        std::cmp::Reverse<usize>,
-        u64,
-        &'a str,
-    );
 
     while chosen.len() < limit {
         let mut best: Option<(&QueueItem, PackKey<'_>)> = None;
@@ -1067,18 +1083,29 @@ fn admit_impact_batch(
     topological_order_within_batch(&chosen, &prep.resolver, impacts)
 }
 
-fn edge_reaches(adj: &[Vec<usize>], start: usize, goal: usize) -> bool {
-    let mut stack = vec![start];
-    let mut visited = vec![false; adj.len()];
+fn edge_reaches(
+    adj: &[Vec<usize>],
+    start: usize,
+    goal: usize,
+    stack: &mut Vec<usize>,
+    visited: &mut [bool],
+) -> bool {
+    stack.clear();
+    stack.push(start);
+    visited.fill(false);
     visited[start] = true;
     while let Some(cur) = stack.pop() {
         if cur == goal {
             return true;
         }
-        for &nxt in &adj[cur] {
-            if !visited[nxt] {
-                visited[nxt] = true;
-                stack.push(nxt);
+        if let Some(edges) = adj.get(cur) {
+            for &next in edges {
+                if let Some(mark) = visited.get_mut(next) {
+                    if !*mark {
+                        *mark = true;
+                        stack.push(next);
+                    }
+                }
             }
         }
     }
@@ -1103,13 +1130,15 @@ fn topological_order_within_batch(
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
 
     // Hard dependency edges (`after`) resolved through the unified `DepResolver`.
-    for (u_idx, item) in chosen.iter().enumerate() {
+    for (u_idx, (item, degree)) in chosen.iter().zip(&mut in_deg).enumerate() {
         for dep in &item.after {
-            let resolved = resolver.canonical_token(dep);
-            if let Some(&dep_idx) = idx_by_id.get(resolved.as_str()) {
-                if dep_idx != u_idx && !adj[dep_idx].contains(&u_idx) {
-                    adj[dep_idx].push(u_idx);
-                    in_deg[u_idx] += 1;
+            let Some(&dep_idx) = idx_by_id.get(resolver.canonical_str(dep)) else {
+                continue;
+            };
+            if let Some(edges) = adj.get_mut(dep_idx) {
+                if dep_idx != u_idx && !edges.contains(&u_idx) {
+                    edges.push(u_idx);
+                    *degree += 1;
                 }
             }
         }
@@ -1126,38 +1155,45 @@ fn topological_order_within_batch(
                 .map(|imp| imp.affected.iter().map(String::as_str).collect())
         })
         .collect();
-    for u_idx in 0..n {
-        let Some(ref ua) = aff_sets[u_idx] else {
-            continue;
-        };
-        for d_idx in 0..n {
-            if u_idx == d_idx {
-                continue;
-            }
-            let Some(ref da) = aff_sets[d_idx] else {
-                continue;
-            };
+    let mut stack = Vec::with_capacity(n);
+    let mut visited = vec![false; n];
+    for (u_idx, upstream) in aff_sets.iter().enumerate() {
+        let Some(ua) = upstream else { continue };
+        for (d_idx, (downstream, degree)) in aff_sets.iter().zip(&mut in_deg).enumerate() {
+            let Some(da) = downstream else { continue };
             if ua.len() > da.len()
-                && da.iter().all(|t| ua.contains(t))
-                && !adj[u_idx].contains(&d_idx)
-                && !edge_reaches(&adj, d_idx, u_idx)
+                && da.is_subset(ua)
+                && adj.get(u_idx).is_some_and(|edges| !edges.contains(&d_idx))
+                && !edge_reaches(&adj, d_idx, u_idx, &mut stack, &mut visited)
             {
-                adj[u_idx].push(d_idx);
-                in_deg[d_idx] += 1;
+                if let Some(edges) = adj.get_mut(u_idx) {
+                    edges.push(d_idx);
+                    *degree += 1;
+                }
             }
         }
     }
 
-    let mut emitted = vec![false; n];
     let mut out = Vec::with_capacity(n);
-    while out.len() < n {
-        let Some(next) = (0..n).find(|&i| !emitted[i] && in_deg[i] == 0) else {
-            break;
-        };
-        emitted[next] = true;
-        out.push(chosen[next].id.clone());
-        for &child in &adj[next] {
-            in_deg[child] = in_deg[child].saturating_sub(1);
+    while let Some((item, edges)) =
+        chosen
+            .iter()
+            .zip(&adj)
+            .zip(&mut in_deg)
+            .find_map(|(entry, degree)| {
+                if *degree != 0 {
+                    return None;
+                }
+                // A node has at most n - 1 incoming edges. Reserve MAX for emitted nodes.
+                *degree = usize::MAX;
+                Some(entry)
+            })
+    {
+        out.push(item.id.clone());
+        for &child in edges {
+            if let Some(degree) = in_deg.get_mut(child) {
+                *degree = degree.saturating_sub(1);
+            }
         }
     }
     out
@@ -1720,6 +1756,16 @@ mod tests {
             10,
         );
         assert_eq!(plan.batch, vec!["upstream", "downstream"]);
+    }
+
+    #[test]
+    fn reachability_resets_scratch_after_an_early_match() {
+        let adj = vec![vec![1, 2], vec![], vec![]];
+        let mut stack = Vec::with_capacity(adj.len());
+        let mut visited = vec![false; adj.len()];
+        assert!(edge_reaches(&adj, 0, 2, &mut stack, &mut visited));
+        assert!(!edge_reaches(&adj, 2, 1, &mut stack, &mut visited));
+        assert!(edge_reaches(&adj, 0, 1, &mut stack, &mut visited));
     }
 
     #[test]

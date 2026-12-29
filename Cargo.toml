@@ -2,6 +2,30 @@
 members = [".", "examples/firecracker-kvm", "examples/github-bridge"]
 resolver = "2"
 
+[workspace.metadata.carnage]
+tiers = ["fast", "safe", "promises"]
+
+[workspace.metadata.carnage.promises.merge_queue]
+crates = ["git-mq"]
+latency = "submit_to_land_ms"
+traffic = "submissions_total"
+errors = "ungated_merges_total"
+saturation = "queue_depth"
+
+[workspace.metadata.carnage.promises.isolated_gates]
+crates = ["git-mq-firecracker"]
+latency = "gate_execution_ms"
+traffic = "gate_requests_total"
+errors = "isolation_violations_total"
+saturation = "active_microvms"
+
+[workspace.metadata.carnage.promises.pr_reconciliation]
+crates = ["git-mq-github"]
+latency = "reconcile_duration_ms"
+traffic = "pull_requests_reconciled_total"
+errors = "stale_head_submissions_total"
+saturation = "pending_pull_requests"
+
 [package]
 name = "git-mq"
 version = "0.1.0"
@@ -9,11 +33,13 @@ edition = "2021"
 license = "MIT"
 authors = ["Stefan Penner"]
 description = "Local merge queue and stacked worktrees stored in Git refs."
-homepage = "https://github.com/stefanpenner/git-mq"
 repository = "https://github.com/stefanpenner/git-mq"
 readme = "README.md"
 keywords = ["git", "merge-queue", "ci", "agents", "tui"]
 categories = ["command-line-utilities", "development-tools"]
+
+[package.metadata.carnage]
+hot = ["core"]
 
 [features]
 default = ["tui"]

@@ -98,6 +98,16 @@ pub fn watch_item<F>(
 where
     F: FnMut(&str, &str, u64),
 {
+    watch_item_inner(repo, paths, id, poll_ms, &mut on_blocked)
+}
+
+fn watch_item_inner(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    id: &str,
+    poll_ms: u64,
+    on_blocked: &mut dyn FnMut(&str, &str, u64),
+) -> Result<WatchOutcome> {
     // A waiter is the actor that StackOwnership.tla's fairness relies on: while blocked it reaps
     // expired owners upstream and keeps a drain running once something is ready.
     let auto_drain = load_trusted_config(repo, None, None, None)

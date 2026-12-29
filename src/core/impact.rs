@@ -175,8 +175,8 @@ impl NonEmptyTargets {
         let mut set = BTreeSet::new();
         for raw in iter {
             let trimmed = raw.as_ref().trim();
-            if !trimmed.is_empty() {
-                set.insert(trimmed.to_string());
+            if !trimmed.is_empty() && !set.contains(trimmed) {
+                set.insert(String::from(trimmed));
             }
         }
         if set.is_empty() {

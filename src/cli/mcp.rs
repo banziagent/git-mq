@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 
 use crate::core::state::Priority;
 use crate::engine::app::{
@@ -20,10 +20,12 @@ use std::path::PathBuf;
 pub fn serve_stdio(repo: &GitRepo, paths: &MqPaths) -> Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut out = stdout.lock();
-
-    for line in stdin.lock().lines() {
-        let line = line?;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if stdin.read_line(&mut line)? == 0 {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -36,8 +38,7 @@ pub fn serve_stdio(repo: &GitRepo, paths: &MqPaths) -> Result<()> {
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("parse error: {e}") }
                 });
-                writeln!(out, "{err}")?;
-                out.flush()?;
+                write_response(&stdout, &err)?;
                 continue;
             }
         };
@@ -104,9 +105,17 @@ pub fn serve_stdio(repo: &GitRepo, paths: &MqPaths) -> Result<()> {
             }),
         };
 
-        writeln!(out, "{response}")?;
-        out.flush()?;
+        write_response(&stdout, &response)?;
     }
+    Ok(())
+}
+
+fn write_response(stdout: &io::Stdout, response: &Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec(response)?;
+    bytes.push(b'\n');
+    let mut out = stdout.lock();
+    out.write_all(&bytes)?;
+    out.flush()?;
     Ok(())
 }
 

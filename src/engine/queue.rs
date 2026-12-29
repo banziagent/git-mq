@@ -476,8 +476,12 @@ impl SubmitIntent {
             wt::validate_lease_name(&lease.name)?;
             wt::lease::save_lease_unlocked(paths, lease)?;
         }
+        let repo_root = paths
+            .root
+            .parent()
+            .ok_or_else(|| anyhow!("mq root '{}' has no parent directory", paths.root.display()))?;
         for name in &self.obsolete_refs {
-            GitRepo::run_git(paths.root.parent().unwrap(), &["update-ref", "-d", name])?;
+            GitRepo::run_git(repo_root, &["update-ref", "-d", name])?;
         }
         for card in &self.cards {
             let _ = fs::remove_file(paths.failure_path(card));
@@ -495,8 +499,12 @@ pub(super) fn recover_submit(paths: &MqPaths) -> Result<()> {
     }
     let intent: SubmitIntent = serde_json::from_slice(&fs::read(&path)?)?;
     let item = intent.state.items.last().context("empty submit intent")?;
+    let repo_root = paths
+        .root
+        .parent()
+        .ok_or_else(|| anyhow!("mq root '{}' has no parent directory", paths.root.display()))?;
     let refs = GitRepo::run_git(
-        paths.root.parent().unwrap(),
+        repo_root,
         &[
             "for-each-ref",
             "--format=%(refname) %(objectname)",

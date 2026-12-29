@@ -190,11 +190,11 @@ pub fn build_lanes(app: &AppState) -> [Vec<LaneEntry>; 4] {
     for it in app.queue.items.iter().filter(|i| i.state.is_active_failure()) {
         if matches_text(&it.id)
             || matches_text(&it.sha)
-            || it.owner.as_deref().is_some_and(&matches_text)
-            || it.submitted_by.as_deref().is_some_and(&matches_text)
-            || it.failure_summary.as_deref().is_some_and(&matches_text)
+            || it.owner.as_deref().is_some_and(matches_text)
+            || it.submitted_by.as_deref().is_some_and(matches_text)
+            || it.failure_summary.as_deref().is_some_and(matches_text)
             || matches_text(&it.branch)
-            || it.title.as_deref().is_some_and(&matches_text)
+            || it.title.as_deref().is_some_and(matches_text)
         {
             open_lane.push(LaneEntry::Item(it.clone()));
         }
@@ -225,9 +225,9 @@ pub fn build_lanes(app: &AppState) -> [Vec<LaneEntry>; 4] {
         if matches_text(&node.name)
             || matches_text(&node.branch)
             || matches_text(node.state.as_str())
-            || node.slot.as_deref().is_some_and(&matches_text)
-            || node.owner.as_deref().is_some_and(&matches_text)
-            || node.submitted_item_id.as_deref().is_some_and(&matches_text)
+            || node.slot.as_deref().is_some_and(matches_text)
+            || node.owner.as_deref().is_some_and(matches_text)
+            || node.submitted_item_id.as_deref().is_some_and(matches_text)
         {
             let linked_card = effective_card(&app.flywheel.cards, node);
             active_lane.push(LaneEntry::Worktree(node.clone(), linked_card.map(Box::new)));
@@ -248,11 +248,11 @@ pub fn build_lanes(app: &AppState) -> [Vec<LaneEntry>; 4] {
     {
         if matches_text(&it.id)
             || matches_text(&it.sha)
-            || it.owner.as_deref().is_some_and(&matches_text)
-            || it.submitted_by.as_deref().is_some_and(&matches_text)
-            || it.failure_summary.as_deref().is_some_and(&matches_text)
+            || it.owner.as_deref().is_some_and(matches_text)
+            || it.submitted_by.as_deref().is_some_and(matches_text)
+            || it.failure_summary.as_deref().is_some_and(matches_text)
             || matches_text(&it.branch)
-            || it.title.as_deref().is_some_and(&matches_text)
+            || it.title.as_deref().is_some_and(matches_text)
         {
             verifying_lane.push(LaneEntry::Item(it.clone()));
         }
@@ -262,9 +262,9 @@ pub fn build_lanes(app: &AppState) -> [Vec<LaneEntry>; 4] {
         .filter(|i| matches!(i.state, ItemState::Landed))
         .rev()
         .filter(|it| query.is_empty() || matches_text(&it.id) || matches_text(&it.branch)
-            || matches_text(&it.sha) || it.landed_sha.as_deref().is_some_and(&matches_text)
-            || it.submitted_by.as_deref().is_some_and(&matches_text)
-            || it.title.as_deref().is_some_and(&matches_text))
+            || matches_text(&it.sha) || it.landed_sha.as_deref().is_some_and(matches_text)
+            || it.submitted_by.as_deref().is_some_and(matches_text)
+            || it.title.as_deref().is_some_and(matches_text))
         .collect();
     landed.sort_by_key(|it| std::cmp::Reverse(it.finished_at));
     let landed_lane = landed.into_iter().take(15).cloned().map(LaneEntry::Item).collect();
@@ -833,7 +833,9 @@ fn render_bottom_inspector(
             out
         }
         Some(LaneEntry::Item(it)) if it.state == ItemState::Testing && app.bep.is_some() => {
-            let bep = app.bep.as_ref().unwrap();
+            let Some(bep) = app.bep.as_ref() else {
+                return;
+            };
             let title = app
                 .title_cache
                 .clone()

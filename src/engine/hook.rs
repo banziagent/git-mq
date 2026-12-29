@@ -303,10 +303,7 @@ fn is_authorized_internal_push(
             return true;
         }
     }
-    if fast_lane_held && canonical_paths_eq(cur, &paths.fast_lane_worktree) {
-        return true;
-    }
-    false
+    fast_lane_held && canonical_paths_eq(cur, &paths.fast_lane_worktree)
 }
 
 fn expected_mq_worktree_path(repo: &GitRepo, cfg: &MqConfig, paths: &MqPaths) -> PathBuf {

@@ -116,28 +116,34 @@ impl FailureReport {
             (32, 0, 96, 0, 0, 0),
         ];
 
+        let mut json = Vec::with_capacity(MAX_FAILURE_JSON_BYTES);
         for &(sum_lim, tail_lim, act_lim, diff_lim, max_commits, commit_lim) in budgets {
-            report.summary = truncate_utf8(&self.summary, sum_lim);
-            report.tail = tail_utf8(&self.tail, tail_lim);
-            report.next_action = truncate_utf8(&self.next_action, act_lim);
-            report.diff_stat = if diff_lim == 0 {
-                None
-            } else {
-                self.diff_stat.as_deref().map(|d| truncate_utf8(d, diff_lim))
-            };
-            report.commits = if max_commits == 0 {
-                Vec::new()
-            } else {
-                self.commits
-                    .iter()
-                    .take(max_commits)
-                    .map(|c| truncate_utf8(c, commit_lim))
-                    .collect()
-            };
-            if let Ok(json) = serde_json::to_string(&report) {
-                if json.len() <= MAX_FAILURE_JSON_BYTES {
-                    return json;
+            // All budgets shrink monotonically, so each pass can reuse the previous fields.
+            report
+                .summary
+                .truncate(report.summary.floor_char_boundary(sum_lim));
+            let start = report.tail.len().saturating_sub(tail_lim);
+            report.tail.drain(..report.tail.ceil_char_boundary(start));
+            report
+                .next_action
+                .truncate(report.next_action.floor_char_boundary(act_lim));
+            if diff_lim == 0 {
+                report.diff_stat = None;
+            } else if let Some(diff) = &mut report.diff_stat {
+                diff.truncate(diff.floor_char_boundary(diff_lim));
+            }
+            report.commits.truncate(max_commits);
+            for commit in &mut report.commits {
+                commit.truncate(commit.floor_char_boundary(commit_lim));
+            }
+            json.clear();
+            if serde_json::to_writer(&mut json, &report).is_ok()
+                && json.len() <= MAX_FAILURE_JSON_BYTES
+            {
+                if let Ok(card) = String::from_utf8(json) {
+                    return card;
                 }
+                break;
             }
         }
 

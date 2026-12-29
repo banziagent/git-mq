@@ -7,7 +7,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -107,39 +108,65 @@ pub(super) enum BgUpdate {
     },
 }
 
+#[derive(Default)]
+struct Pending {
+    force_refresh: bool,
+    inspect: Option<(String, bool)>,
+    activity: Option<(String, PathBuf)>,
+}
+
 pub(super) struct BgWorker {
-    req_tx: Option<Sender<BgRequest>>,
+    pending: Arc<Mutex<Pending>>,
+    wake_tx: Option<SyncSender<()>>,
     upd_rx: Receiver<BgUpdate>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl BgWorker {
-    pub fn spawn(
-        repo: GitRepo,
-        paths: MqPaths,
-        target_branch: String,
-        batch_size: usize,
-    ) -> Self {
-        let (req_tx, req_rx) = mpsc::channel::<BgRequest>();
-        let (upd_tx, upd_rx) = mpsc::channel::<BgUpdate>();
+    pub fn spawn(repo: GitRepo, paths: MqPaths, target_branch: String, batch_size: usize) -> Self {
+        let pending = Arc::new(Mutex::new(Pending::default()));
+        let requests = Arc::clone(&pending);
+        let (wake_tx, wake_rx) = mpsc::sync_channel(1);
+        // Backpressure only the worker. Dropping upd_rx releases a blocked send.
+        let (upd_tx, upd_rx) = mpsc::sync_channel(1);
 
         let handle = thread::Builder::new()
             .name("git-mq-ui-bg".into())
             .spawn(move || {
-                worker_loop(repo, paths, target_branch, batch_size, req_rx, upd_tx);
+                worker_loop(
+                    repo,
+                    paths,
+                    target_branch,
+                    batch_size,
+                    requests,
+                    wake_rx,
+                    upd_tx,
+                );
             })
             .ok();
 
         Self {
-            req_tx: Some(req_tx),
+            pending,
+            wake_tx: Some(wake_tx),
             upd_rx,
             handle,
         }
     }
 
     pub fn send(&self, req: BgRequest) {
-        if let Some(ref tx) = self.req_tx {
-            let _ = tx.send(req);
+        {
+            let Ok(mut pending) = self.pending.lock() else {
+                return;
+            };
+            match req {
+                BgRequest::RefreshNow => pending.force_refresh = true,
+                BgRequest::Inspect { rev, need_diff } => pending.inspect = Some((rev, need_diff)),
+                BgRequest::Activity { name, path } => pending.activity = Some((name, path)),
+            }
+        }
+        // A full channel already has a wake queued for the latest requests.
+        if let Some(tx) = &self.wake_tx {
+            let _ = tx.try_send(());
         }
     }
 
@@ -151,7 +178,7 @@ impl BgWorker {
 impl Drop for BgWorker {
     fn drop(&mut self) {
         // Closing the request channel signals the worker thread to exit promptly.
-        self.req_tx.take();
+        self.wake_tx.take();
         // Detach rather than blocking UI exit if a slow git status is mid-flight.
         let _ = self.handle.take();
     }
@@ -162,8 +189,9 @@ fn worker_loop(
     paths: MqPaths,
     target_branch: String,
     batch_size: usize,
-    req_rx: Receiver<BgRequest>,
-    upd_tx: Sender<BgUpdate>,
+    requests: Arc<Mutex<Pending>>,
+    wake_rx: Receiver<()>,
+    upd_tx: SyncSender<BgUpdate>,
 ) {
     let mut is_active = true;
     let mut last_refresh = Instant::now() - ACTIVE_REFRESH_INTERVAL;
@@ -173,33 +201,21 @@ fn worker_loop(
     loop {
         let (refresh_interval, extras_interval) = adaptive_intervals(is_active);
         let wait = refresh_interval.saturating_sub(last_refresh.elapsed());
-        let mut force_refresh = false;
-        let mut pending_inspect: Option<(String, bool)> = None;
-        let mut pending_activity: Option<(String, PathBuf)> = None;
-
-        match req_rx.recv_timeout(wait) {
-            Ok(req) => {
-                collect_req(
-                    req,
-                    &mut force_refresh,
-                    &mut pending_inspect,
-                    &mut pending_activity,
-                );
-                // Coalesce burst requests so rapid arrowing only inspects the latest item.
-                while let Ok(next) = req_rx.try_recv() {
-                    collect_req(
-                        next,
-                        &mut force_refresh,
-                        &mut pending_inspect,
-                        &mut pending_activity,
-                    );
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+        if let Err(RecvTimeoutError::Disconnected) = wake_rx.recv_timeout(wait) {
+            break;
         }
+        let Pending {
+            force_refresh,
+            inspect,
+            activity,
+        } = {
+            let Ok(mut pending) = requests.lock() else {
+                break;
+            };
+            std::mem::take(&mut *pending)
+        };
 
-        if let Some((rev, need_diff)) = pending_inspect {
+        if let Some((rev, need_diff)) = inspect {
             let commit = Some(repo.commit_title_and_body(&rev));
             let diff = if need_diff {
                 Some(
@@ -217,7 +233,7 @@ fn worker_loop(
             }
         }
 
-        if let Some((name, path)) = pending_activity {
+        if let Some((name, path)) = activity {
             let act = activity::load(&path);
             if upd_tx
                 .send(BgUpdate::Activity {
@@ -277,23 +293,6 @@ fn worker_loop(
             {
                 break;
             }
-        }
-    }
-}
-
-fn collect_req(
-    req: BgRequest,
-    force_refresh: &mut bool,
-    pending_inspect: &mut Option<(String, bool)>,
-    pending_activity: &mut Option<(String, PathBuf)>,
-) {
-    match req {
-        BgRequest::RefreshNow => *force_refresh = true,
-        BgRequest::Inspect { rev, need_diff } => {
-            *pending_inspect = Some((rev, need_diff));
-        }
-        BgRequest::Activity { name, path } => {
-            *pending_activity = Some((name, path));
         }
     }
 }
@@ -410,6 +409,30 @@ mod tests {
             "git {args:?} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn full_wake_channel_preserves_latest_requests() {
+        let (wake_tx, wake_rx) = mpsc::sync_channel(1);
+        let (_upd_tx, upd_rx) = mpsc::sync_channel(1);
+        let worker = BgWorker {
+            pending: Arc::default(),
+            wake_tx: Some(wake_tx),
+            upd_rx,
+            handle: None,
+        };
+        worker.send(BgRequest::RefreshNow);
+        for rev in ["first", "last"] {
+            worker.send(BgRequest::Inspect {
+                rev: rev.into(),
+                need_diff: true,
+            });
+        }
+        assert!(wake_rx.try_recv().is_ok());
+        assert!(wake_rx.try_recv().is_err());
+        let pending = worker.pending.lock().expect("pending requests");
+        assert!(pending.force_refresh);
+        assert_eq!(pending.inspect, Some(("last".into(), true)));
     }
 
     #[test]
