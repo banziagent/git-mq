@@ -833,7 +833,9 @@ fn render_bottom_inspector(
             out
         }
         Some(LaneEntry::Item(it)) if it.state == ItemState::Testing && app.bep.is_some() => {
-            let bep = app.bep.as_ref().unwrap();
+            let Some(bep) = app.bep.as_ref() else {
+                return;
+            };
             let title = app
                 .title_cache
                 .clone()
