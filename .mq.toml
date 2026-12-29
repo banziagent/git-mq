@@ -21,3 +21,7 @@ name = "test"
 run = "cargo build --workspace && PATH=\"$PWD/target/debug:$PATH\" cargo test --workspace --all-targets && cargo test -p git-mq --no-default-features --all-targets"
 needs = ["clippy"]
 paths = ["src/**", "tests/**", "examples/**", "Cargo.toml"]
+
+[[gates]]
+name = "carnage"
+run = "carnage check -w . && carnage ratchet -w . --check"
